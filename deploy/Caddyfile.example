@@ -1,0 +1,15 @@
+# Caddy 生产反向代理配置（自动申请与续期 HTTPS 证书 + 原生支持 WebSocket/noVNC）
+# 1. 将 zeno.example.com 替换为你的域名，并确保 DNS A 记录指向本服务器
+# 2. 若服务器暂未绑定域名，可将域名替换为 `:80` 先通过内网/公网 IP HTTP 访问
+
+zeno.example.com {
+	encode gzip zstd
+
+	# WebSocket / 长任务流式请求无需额外缓冲
+	reverse_proxy 127.0.0.1:8090 {
+		header_up Host {host}
+		header_up X-Forwarded-Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote_host}
+	}
+}

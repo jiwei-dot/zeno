@@ -1,0 +1,27 @@
+# 运行时/用户数据（含密钥、密码哈希、磁盘镜像）—— 绝不入库
+data/
+*.qcow2
+*.img
+*.log
+*.pid
+
+# 构建产物
+bin/
+/sandboxd
+/guest-agent
+
+# 临时输出
+out/
+tmp/
+*.test
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp

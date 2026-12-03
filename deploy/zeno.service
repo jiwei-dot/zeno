@@ -1,0 +1,24 @@
+[Unit]
+Description=Zeno Multi-Tenant AI Cloud Computer Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 根据实际运行用户和路径调整（确保该用户在 kvm 组，如使用 QEMU）
+User=jiwei
+Group=jiwei
+WorkingDirectory=/home/jiwei/agent-sandbox
+Environment=PATH=/home/jiwei/.local/node22/bin:/home/jiwei/.local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-/home/jiwei/agent-sandbox/deploy/zeno.env
+ExecStart=/home/jiwei/agent-sandbox/bin/sandboxd -work-dir /home/jiwei/agent-sandbox
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=45s
+KillSignal=SIGTERM
+KillMode=mixed
+NoNewPrivileges=true
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

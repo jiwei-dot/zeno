@@ -1,0 +1,58 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Use Aliyun mirror for fast, reliable package installation
+RUN sed -i 's|archive.ubuntu.com|mirrors.aliyun.com|g; s|security.ubuntu.com|mirrors.aliyun.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    wget \
+    sudo \
+    git \
+    python3 \
+    python3-pip \
+    procps \
+    xvfb \
+    x11vnc \
+    scrot \
+    xdotool \
+    dbus-x11 \
+    xfce4 \
+    xfce4-terminal \
+    xfdesktop4 \
+    thunar \
+    mousepad \
+    yaru-theme-gtk \
+    yaru-theme-icon \
+    fonts-noto-cjk \
+    fonts-dejavu-core \
+    libnss3 \
+    libgbm1 \
+    libasound2t64 \
+    xdg-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install official Google Chrome (.deb, avoids Ubuntu snap issues inside containers)
+RUN curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+    && rm -f /tmp/chrome.deb \
+    && rm -rf /var/lib/apt/lists/*
+
+# Configure default 'ubuntu' user (exists in ubuntu:24.04 with UID 1000) with passwordless sudo
+RUN echo "ubuntu ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
+    && mkdir -p /workspace /home/ubuntu/Desktop /home/ubuntu/.config/xfce4/xfconf/xfce-perchannel-xml /home/ubuntu/.config/xfce4/terminal /etc/polkit-1/rules.d \
+    && printf 'polkit.addRule(function(action, subject) { if (action.id.indexOf("org.freedesktop.color-manager.") === 0) return polkit.Result.YES; });\n' > /etc/polkit-1/rules.d/45-allow-colord.rules \
+    && chown -R ubuntu:ubuntu /home/ubuntu /workspace
+
+COPY guest-agent /usr/local/bin/guest-agent
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/guest-agent /usr/local/bin/entrypoint.sh
+
+USER ubuntu
+WORKDIR /workspace
+
+EXPOSE 18080 5900
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
