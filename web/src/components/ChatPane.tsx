@@ -1,16 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Menu, PanelRight } from "lucide-react";
 import type { Attachment, EngineProfile, Thread, ThreadItem } from "../api/types";
-import { Composer } from "./Composer";
+import { AgentThread } from "./AgentThread";
 import { EngineBadge } from "./EngineBadge";
-import { MessageList } from "./MessageList";
 
 export function ChatPane({
   thread,
   items,
   profiles,
   running,
-  loading,
   error,
   drawerOpen,
   onOpenNav,
@@ -36,12 +34,7 @@ export function ChatPane({
   onUpload: (file: File) => Promise<Attachment>;
   onCreate: () => void;
 }) {
-  const [seed, setSeed] = useState<{ threadId: string; id: number; text: string } | null>(null);
-  const seedSeq = useRef(0);
-
-  useEffect(() => {
-    setSeed(null);
-  }, [thread?.id]);
+  const [savingProfile, setSavingProfile] = useState(false);
 
   return (
     <section className="chat">
@@ -53,8 +46,25 @@ export function ChatPane({
           <h1>{thread?.title || "Zeno"}</h1>
           {thread ? (
             <div className="chat-badges">
+              <label className="profile-pick">
+                <span className="sr">引擎配置</span>
+                <select
+                  value={thread.profile_id}
+                  disabled={savingProfile || profiles.length === 0}
+                  onChange={(event) => {
+                    const profileId = event.target.value;
+                    setSavingProfile(true);
+                    void onProfile(profileId).finally(() => setSavingProfile(false));
+                  }}
+                >
+                  {profiles.map((profile) => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.name} · {profile.model_id}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <EngineBadge engine={thread.engine} />
-              {thread.model_id ? <span className="model">{thread.model_id}</span> : null}
             </div>
           ) : null}
         </div>
@@ -71,23 +81,12 @@ export function ChatPane({
 
       {thread ? (
         <>
-          <MessageList
+          {error ? <div className="banner">{error}</div> : null}
+          <AgentThread
             items={items}
-            loading={loading && items.length === 0}
-            onQuickPrompt={(text) => {
-              seedSeq.current += 1;
-              setSeed({ threadId: thread.id, id: seedSeq.current, text });
-            }}
-          />
-          <Composer
-            thread={thread}
-            profiles={profiles}
             running={running}
-            error={error}
-            seed={seed}
             onSend={onSend}
             onAbort={onAbort}
-            onProfile={onProfile}
             onUpload={onUpload}
           />
         </>

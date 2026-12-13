@@ -1,3 +1,4 @@
+import { applyAguiEvent } from "../lib/agui";
 import type { Sandbox, Thread, ThreadItem, TimelineBlock, ToolStep, WsEvent } from "./types";
 
 export interface CursorVisual {
@@ -60,6 +61,13 @@ export function applyWsEvent(items: ThreadItem[], ev: WsEvent): ThreadItem[] {
           updated_at: ev.timestamp || item.updated_at,
         };
       });
+    }
+    case "agui": {
+      const record = asRecord(payload);
+      if (!record || typeof record.type !== "string") return items;
+      const meta = asRecord(record.metadata);
+      const itemId = typeof meta?.itemId === "string" ? meta.itemId : undefined;
+      return mapAssistant(items, ev, itemId, (item) => applyAguiEvent(item, record));
     }
     case "tool_start":
     case "tool_end": {

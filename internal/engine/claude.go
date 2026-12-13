@@ -266,18 +266,20 @@ func (p *claudeStreamParser) consumeLine(raw []byte, emit func(StreamEvent)) {
 			switch delta["type"] {
 			case "thinking_delta":
 				if s, _ := delta["thinking"].(string); s != "" {
-					p.sawThinkDelta = true
-					p.thinking.WriteString(s)
-					if emit != nil {
-						emit(StreamEvent{Kind: EventThinkingDelta, Text: s})
+					if extra, ok := uniqueAppend(&p.thinking, s); ok {
+						p.sawThinkDelta = true
+						if emit != nil {
+							emit(StreamEvent{Kind: EventThinkingDelta, Text: extra})
+						}
 					}
 				}
 			case "text_delta":
 				if s, _ := delta["text"].(string); s != "" {
-					p.sawTextDelta = true
-					p.text.WriteString(s)
-					if emit != nil {
-						emit(StreamEvent{Kind: EventTextDelta, Text: s})
+					if extra, ok := uniqueAppend(&p.text, s); ok {
+						p.sawTextDelta = true
+						if emit != nil {
+							emit(StreamEvent{Kind: EventTextDelta, Text: extra})
+						}
 					}
 				}
 			}
@@ -297,18 +299,18 @@ func (p *claudeStreamParser) consumeLine(raw []byte, emit func(StreamEvent)) {
 				if s == "" {
 					s, _ = blk["text"].(string)
 				}
-				if !p.sawThinkDelta && s != "" {
-					p.thinking.WriteString(s)
+				if extra, ok := uniqueAppend(&p.thinking, s); ok {
+					p.sawThinkDelta = true
 					if emit != nil {
-						emit(StreamEvent{Kind: EventThinkingDelta, Text: s})
+						emit(StreamEvent{Kind: EventThinkingDelta, Text: extra})
 					}
 				}
 			case "text":
 				s, _ := blk["text"].(string)
-				if !p.sawTextDelta && s != "" {
-					p.text.WriteString(s)
+				if extra, ok := uniqueAppend(&p.text, s); ok {
+					p.sawTextDelta = true
 					if emit != nil {
-						emit(StreamEvent{Kind: EventTextDelta, Text: s})
+						emit(StreamEvent{Kind: EventTextDelta, Text: extra})
 					}
 				}
 			case "tool_use":
@@ -380,6 +382,30 @@ func (p *claudeStreamParser) upsertToolStep(idRaw, nameRaw, input any) model.Too
 	p.stepIdx[id] = len(p.steps)
 	p.steps = append(p.steps, st)
 	return st
+}
+
+// uniqueAppend writes s unless it is a replay of text already in buf.
+// If s is a growing snapshot of buf, only the new suffix is written.
+func uniqueAppend(buf *strings.Builder, s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	cur := buf.String()
+	if cur == "" {
+		buf.WriteString(s)
+		return s, true
+	}
+	if strings.HasSuffix(cur, s) {
+		return "", false
+	}
+	if strings.HasPrefix(s, cur) {
+		s = s[len(cur):]
+		if s == "" {
+			return "", false
+		}
+	}
+	buf.WriteString(s)
+	return s, true
 }
 
 func extractClaudeToolResult(v any) string {

@@ -194,7 +194,102 @@ func (p *grokStreamParser) consumeLine(raw []byte, emit func(StreamEvent)) {
 		p.err = fmt.Errorf("%s", msg)
 		return
 	}
+	if ev["method"] == "session/update" || ev["sessionUpdate"] != nil {
+		p.consumeACP(ev, emit)
+		return
+	}
 	p.claudeStreamParser.consumeLine(raw, emit)
+}
+
+func (p *grokStreamParser) consumeACP(ev map[string]any, emit func(StreamEvent)) {
+	update := ev
+	if ev["method"] == "session/update" {
+		params, _ := ev["params"].(map[string]any)
+		if params != nil {
+			if sid, _ := params["sessionId"].(string); sid != "" {
+				p.sessionID = sid
+			}
+			if u, ok := params["update"].(map[string]any); ok {
+				update = u
+			}
+		}
+	}
+	kind, _ := update["sessionUpdate"].(string)
+	content, _ := update["content"].(map[string]any)
+	text, _ := content["text"].(string)
+	switch kind {
+	case "agent_thought_chunk":
+		if extra, ok := uniqueAppend(&p.thinking, text); ok && emit != nil {
+			emit(StreamEvent{Kind: EventThinkingDelta, Text: extra})
+		}
+	case "agent_message_chunk":
+		if extra, ok := uniqueAppend(&p.text, text); ok && emit != nil {
+			emit(StreamEvent{Kind: EventTextDelta, Text: extra})
+		}
+	case "tool_call":
+		title, _ := update["title"].(string)
+		if title == "search_tool" {
+			return
+		}
+		id, _ := update["toolCallId"].(string)
+		name, args := unwrapAntigravityTool(title, update["rawInput"])
+		if name == "search_tool" {
+			return
+		}
+		st := p.upsertToolStep(id, name, args)
+		if emit != nil {
+			emit(StreamEvent{Kind: EventToolStart, Step: st})
+		}
+	case "tool_call_update":
+		status, _ := update["status"].(string)
+		if status != "completed" && status != "failed" {
+			title, _ := update["title"].(string)
+			id, _ := update["toolCallId"].(string)
+			name, args := unwrapAntigravityTool(title, update["rawInput"])
+			if name != "" && name != "search_tool" && name != "use_tool" {
+				st := p.upsertToolStep(id, name, args)
+				if emit != nil {
+					emit(StreamEvent{Kind: EventToolStart, Step: st})
+				}
+			}
+			return
+		}
+		id, _ := update["toolCallId"].(string)
+		title, _ := update["title"].(string)
+		name, args := unwrapAntigravityTool(title, update["rawInput"])
+		if name == "search_tool" {
+			return
+		}
+		out := ""
+		if raw := update["rawOutput"]; raw != nil {
+			if m, ok := raw.(map[string]any); ok {
+				if nested, ok := m["output"].(map[string]any); ok {
+					if s, ok := nested["OkayOutput"].(string); ok {
+						out = s
+					}
+				}
+				if out == "" {
+					if s, ok := m["content"].(string); ok {
+						out = s
+					}
+				}
+			}
+			if out == "" {
+				b, _ := json.Marshal(raw)
+				out = string(b)
+			}
+		}
+		st := p.upsertToolStep(id, name, args)
+		st.Output = out
+		st.Done = true
+		st.IsError = status == "failed"
+		if idx, exists := p.stepIdx[st.ID]; exists {
+			p.steps[idx] = st
+		}
+		if emit != nil {
+			emit(StreamEvent{Kind: EventToolEnd, Step: st})
+		}
+	}
 }
 
 func replaceEnvVars(base []string, overrides map[string]string) []string {

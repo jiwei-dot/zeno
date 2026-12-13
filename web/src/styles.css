@@ -1,3 +1,7 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "tw-shimmer";
+
 :root {
   color-scheme: dark;
   --bg: #0c0d10;
@@ -32,6 +36,25 @@
   --mono: ui-monospace, "SFMono-Regular", "PingFang SC", "Microsoft YaHei", monospace;
   --sidebar: 272px;
   --drawer: 420px;
+  --radius: 0.625rem;
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
 }
 
 * { box-sizing: border-box; }
@@ -44,8 +67,10 @@ body {
   font-size: 14px;
   line-height: 1.45;
 }
-button, input, select, textarea { font: inherit; color: inherit; }
-button { cursor: pointer; touch-action: manipulation; }
+@layer base {
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; touch-action: manipulation; }
+}
 ::selection { background: rgba(228, 192, 122, 0.28); }
 :focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
 .sr {
@@ -335,6 +360,8 @@ button { cursor: pointer; touch-action: manipulation; }
 .pill.bad { color: var(--danger); }
 
 .chat { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.agent-thread { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.agent-thread > * { flex: 1; min-height: 0; }
 .chat-top {
   display: flex;
   align-items: center;
@@ -554,12 +581,37 @@ button { cursor: pointer; touch-action: manipulation; }
 .chev { transition: transform 120ms ease; }
 .chev.open { transform: rotate(0deg); }
 .chev:not(.open) { transform: rotate(-90deg); }
-.process {
+.think, .process {
   margin: 0 0 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--surface);
 }
+.think-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 8px 10px;
+  font-size: 12px;
+  text-align: left;
+}
+.think-toggle:hover { color: var(--text); }
+.think-body {
+  margin: 0;
+  padding: 0 12px 10px;
+  max-height: 160px;
+  overflow: auto;
+  color: var(--text-dim);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.think.live .think-body { max-height: 120px; }
 .process-toggle {
   width: 100%;
   display: flex;
@@ -1056,3 +1108,48 @@ button { cursor: pointer; touch-action: manipulation; }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: rgba(232, 220, 196, 0.16); border-radius: 99px; }
+
+@custom-variant data-open (&:where([data-state="open"], [data-open]:not([data-open="false"])));
+
+@custom-variant data-closed (&:where([data-state="closed"], [data-closed]:not([data-closed="false"])));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  @keyframes collapsible-down {
+  from {
+    height: 0;
+    }
+  to {
+    height: var(--radix-collapsible-content-height, var(--collapsible-panel-height, auto));
+    }
+  }
+  @keyframes collapsible-up {
+  from {
+    height: var(--radix-collapsible-content-height, var(--collapsible-panel-height, auto));
+    }
+  to {
+    height: 0;
+    }
+  }
+}

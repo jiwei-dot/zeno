@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowDown, Check, ChevronDown, Copy, Loader2, Paperclip } from "lucide-react";
-import type { ThreadItem, ToolStep } from "../api/types";
+import type { ThreadItem, TimelineBlock, ToolStep } from "../api/types";
+import { displayBlocks } from "../lib/agui";
 import { formatBytes, formatDurationMs, formatWhen, pretty, toolSummary } from "../lib/format";
 import { EngineBadge } from "./EngineBadge";
 import { RichText } from "./RichText";
@@ -107,11 +108,10 @@ function Message({ item }: { item: ThreadItem }) {
 
   const streaming = item.status === "running";
   const now = useNow(streaming);
-  const sequence = displaySequence(item);
-  const { process, response } = splitProcess(sequence);
+  const blocks = displayBlocks(item);
+  const answer = blocks.flatMap((block) => (block.kind === "text" && block.text ? [block.text] : [])).join("\n\n");
   const when = formatWhen(item.created_at);
-  const showResponse = response.length > 0 || (streaming && item.phase === "responding");
-  const responseCaret = streaming && (item.phase === "responding" || (!item.phase && response.length > 0));
+  const last = blocks[blocks.length - 1];
   return (
     <article className={`msg assistant status-${item.status}`}>
       <header className="msg-meta">
@@ -129,13 +129,19 @@ function Message({ item }: { item: ThreadItem }) {
               {when}
             </time>
           ) : null}
-          {response ? <CopyButton text={response} /> : null}
+          {answer ? <CopyButton text={answer} /> : null}
         </span>
       </header>
-      {process.length > 0 ? (
-        <ProcessTimeline item={item} blocks={process} now={now} streaming={streaming} />
-      ) : null}
-      {showResponse ? <RichText text={response} streaming={responseCaret} /> : null}
+      {blocks.map((block, index) => (
+        <StreamBlock
+          key={`${block.kind}-${block.step_id || block.message_id || block.step_name || index}`}
+          block={block}
+          item={item}
+          now={now}
+          streaming={streaming && index === blocks.length - 1}
+          caret={streaming && index === blocks.length - 1 && (last?.kind === "text" || last?.kind === "thinking")}
+        />
+      ))}
       {item.error ? (
         <div className="alert slim" role="alert">
           <AlertCircle size={15} />
@@ -214,9 +220,8 @@ function StatusPill({
   toolLabel: string;
 }) {
   if (status === "running") {
-    let label = `连接引擎 · ${elapsed}s`;
-    if (phase === "thinking") label = `思考中 · ${elapsed}s`;
-    else if (phase === "tool") label = `执行 ${toolLabel} · ${elapsed}s`;
+    let label = `思考中 · ${elapsed}s`;
+    if (phase === "tool") label = `执行 ${toolLabel} · ${elapsed}s`;
     else if (phase === "responding") label = `生成回复 · ${elapsed}s`;
     return (
       <span className="pill live">
@@ -230,50 +235,19 @@ function StatusPill({
   return null;
 }
 
-type ViewBlock =
-  | { kind: "thinking"; text: string }
-  | { kind: "tool"; step: ToolStep }
-  | { kind: "text"; text: string };
-
-function displaySequence(item: ThreadItem): ViewBlock[] {
-  if (item.timeline && item.timeline.length > 0) {
-    const steps = new Map((item.steps ?? []).map((step) => [step.id, step]));
-    const blocks: ViewBlock[] = [];
-    for (const block of item.timeline) {
-      if (block.kind === "thinking" && block.text) blocks.push({ kind: "thinking", text: block.text });
-      else if (block.kind === "text" && block.text) blocks.push({ kind: "text", text: block.text });
-      else if (block.kind === "tool" && block.step_id) {
-        const step = steps.get(block.step_id);
-        if (step) blocks.push({ kind: "tool", step });
-      }
-    }
-    if (blocks.length > 0) return blocks;
+function phaseLabel(name: string): string {
+  switch (name) {
+    case "thinking":
+      return "思考";
+    case "tool":
+      return "工具";
+    case "responding":
+      return "回复";
+    case "starting":
+      return "开始";
+    default:
+      return name;
   }
-  const legacy: ViewBlock[] = [];
-  if (item.thinking) legacy.push({ kind: "thinking", text: item.thinking });
-  for (const step of item.steps ?? []) legacy.push({ kind: "tool", step });
-  if (item.text) legacy.push({ kind: "text", text: item.text });
-  return legacy;
-}
-
-function splitProcess(blocks: ViewBlock[]): { process: ViewBlock[]; response: string } {
-  let lastTool = -1;
-  blocks.forEach((block, index) => {
-    if (block.kind === "tool") lastTool = index;
-  });
-  if (lastTool < 0) {
-    return {
-      process: blocks.filter((block) => block.kind === "thinking"),
-      response: blocks.flatMap((block) => (block.kind === "text" ? [block.text] : [])).join(""),
-    };
-  }
-  const process: ViewBlock[] = [];
-  const response: string[] = [];
-  blocks.forEach((block, index) => {
-    if (block.kind === "text" && index > lastTool) response.push(block.text);
-    else process.push(block);
-  });
-  return { process, response: response.join("") };
 }
 
 function activeToolLabel(item: ThreadItem): string {
@@ -283,66 +257,68 @@ function activeToolLabel(item: ThreadItem): string {
   return step ? toolSummary(step) : "工具";
 }
 
-function processStats(blocks: ViewBlock[], item: ThreadItem): { steps: number; errors: number; duration: number } {
-  let steps = 0;
-  let errors = 0;
-  let toolMs = 0;
-  for (const block of blocks) {
-    if (block.kind === "thinking" || block.kind === "tool") steps += 1;
-    if (block.kind === "tool") {
-      if (block.step.is_error) errors += 1;
-      if (typeof block.step.duration_ms === "number") toolMs += block.step.duration_ms;
-    }
-  }
-  const start = Date.parse(item.created_at);
-  const end = Date.parse(item.updated_at);
-  const wall = Number.isFinite(start) && Number.isFinite(end) && end > start ? end - start : 0;
-  return { steps, errors, duration: wall > 0 ? wall : toolMs };
-}
-
-function ProcessTimeline({
+function StreamBlock({
+  block,
   item,
-  blocks,
   now,
   streaming,
+  caret,
 }: {
+  block: TimelineBlock;
   item: ThreadItem;
-  blocks: ViewBlock[];
   now: number;
   streaming: boolean;
+  caret: boolean;
 }) {
-  const collapsible = item.status === "completed";
-  const [open, setOpen] = useState(false);
-  const stats = processStats(blocks, item);
-  const duration = stats.duration > 0 ? formatDurationMs(stats.duration) : "";
+  if (block.kind === "thinking" && block.text) {
+    return <ThinkingBlock text={block.text} streaming={streaming} />;
+  }
+  if (block.kind === "text" && block.text) {
+    return <RichText text={block.text} streaming={caret} />;
+  }
+  if (block.kind === "tool" && block.step_id) {
+    const step = (item.steps ?? []).find((itemStep) => itemStep.id === block.step_id);
+    if (!step) return null;
+    return <ToolCard step={step} now={now} />;
+  }
+  if (block.kind === "activity") {
+    if (item.status !== "running") return null;
+    return (
+      <div className="agui-activity">
+        <span>{block.activity_type === "phase" ? "进度" : block.activity_type || "进度"}</span>
+        <strong>{phaseLabel(block.text || "")}</strong>
+      </div>
+    );
+  }
+  if (block.kind === "step" && block.step_name) {
+    return (
+      <div className={block.done ? "agui-step done" : "agui-step"}>
+        <span>{block.done ? "步骤完成" : "步骤"}</span>
+        <strong>{phaseLabel(block.step_name)}</strong>
+      </div>
+    );
+  }
+  return null;
+}
+
+function ThinkingBlock({ text, streaming }: { text: string; streaming: boolean }) {
+  const [open, setOpen] = useState(streaming);
+  useEffect(() => {
+    setOpen(streaming);
+  }, [streaming]);
+  const lines = text.split("\n");
+  const body = streaming ? lines.slice(-8).join("\n") : text;
   return (
-    <section className="process">
-      {collapsible ? (
-        <button type="button" className="process-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-          <ChevronDown size={14} className={open ? "chev open" : "chev"} />
-          <span>
-            执行过程 · {stats.steps} 步{duration ? ` · 用时 ${duration}` : ""}
-          </span>
-          {stats.errors > 0 ? <span className="process-errors">{stats.errors} 个错误</span> : null}
-        </button>
-      ) : null}
-      {!collapsible || open ? (
-        <ol className="process-rail">
-          {blocks.map((block, index) => (
-            <li className="process-block" key={`${block.kind}-${index}`}>
-              {block.kind === "thinking" ? (
-                <pre className="process-thinking">
-                  {block.text}
-                  {streaming && item.phase === "thinking" && index === blocks.length - 1 ? (
-                    <span className="caret" aria-hidden="true" />
-                  ) : null}
-                </pre>
-              ) : null}
-              {block.kind === "text" ? <div className="process-text">{block.text}</div> : null}
-              {block.kind === "tool" ? <ToolCard step={block.step} now={now} /> : null}
-            </li>
-          ))}
-        </ol>
+    <section className={streaming ? "think live" : "think"}>
+      <button type="button" className="think-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        <ChevronDown size={14} className={open ? "chev open" : "chev"} />
+        <span>{streaming ? "思考中" : "思考"}</span>
+      </button>
+      {open ? (
+        <pre className="think-body">
+          {body}
+          {streaming ? <span className="caret" aria-hidden="true" /> : null}
+        </pre>
       ) : null}
     </section>
   );
