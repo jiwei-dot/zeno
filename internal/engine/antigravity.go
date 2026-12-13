@@ -484,9 +484,11 @@ func unwrapAntigravityTool(title string, rawInput any) (string, any) {
 			inner, hasInner = v, true
 		} else if v, ok := m["arguments"]; ok {
 			inner, hasInner = v, true
+		} else if v, ok := m["tool_input"]; ok {
+			inner, hasInner = v, true
 		}
 	}
-	if title == "call_mcp_tool" || (toolName != "" && hasInner) {
+	if title == "call_mcp_tool" || title == "use_tool" || (toolName != "" && hasInner) {
 		if toolName != "" {
 			name = toolName
 		}
