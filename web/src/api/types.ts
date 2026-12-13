@@ -79,9 +79,14 @@ export interface ToolStep {
 }
 
 export interface TimelineBlock {
-  kind: "thinking" | "tool" | "text";
+  kind: "thinking" | "tool" | "text" | "activity" | "step";
   text?: string;
   step_id?: string;
+  message_id?: string;
+  activity_type?: string;
+  content?: Record<string, unknown>;
+  step_name?: string;
+  done?: boolean;
 }
 
 export interface Attachment {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jiwei/agent-sandbox/internal/agui"
 	"github.com/jiwei/agent-sandbox/internal/config"
 	"github.com/jiwei/agent-sandbox/internal/events"
 	"github.com/jiwei/agent-sandbox/internal/lease"
@@ -228,6 +229,8 @@ func (c *Coordinator) executeTurn(
 		TurnID:   turnID,
 		Payload:  assistant,
 	})
+	stream := agui.NewRun(th.ID, turnID, assistant.ID)
+	c.publishAgui(user.ID, th.ID, turnID, stream.Start())
 
 	tok, err := c.leases.Issue(lease.Identity{
 		UserID:    user.ID,
@@ -235,6 +238,7 @@ func (c *Coordinator) executeTurn(
 		ProfileID: prof.ID,
 	})
 	if err != nil {
+		c.publishAgui(user.ID, th.ID, turnID, stream.Finish("failed", err.Error()))
 		c.finishError(user.ID, &assistant, err)
 		return
 	}
@@ -257,13 +261,7 @@ func (c *Coordinator) executeTurn(
 		}
 		phase = next
 		assistant.Phase = phase
-		c.publish(events.Event{
-			Type:     "turn_phase",
-			UserID:   user.ID,
-			ThreadID: th.ID,
-			TurnID:   turnID,
-			Payload:  map[string]any{"item_id": assistant.ID, "phase": phase},
-		})
+		c.publishAgui(user.ID, th.ID, turnID, stream.OnPhase(phase))
 	}
 	persistPartial := func() {
 		snap := assistant
@@ -308,13 +306,7 @@ func (c *Coordinator) executeTurn(
 					timeline = appendTimelineText(timeline, "thinking", clean)
 				}
 				setPhase("thinking")
-				c.publish(events.Event{
-					Type:     "thinking_delta",
-					UserID:   user.ID,
-					ThreadID: th.ID,
-					TurnID:   turnID,
-					Payload:  map[string]any{"item_id": assistant.ID, "delta": clean},
-				})
+				c.publishAgui(user.ID, th.ID, turnID, stream.OnThinking(clean))
 			case EventTextDelta:
 				clean := redact.Text(ev.Text)
 				if clean != "" {
@@ -322,13 +314,7 @@ func (c *Coordinator) executeTurn(
 					timeline = appendTimelineText(timeline, "text", clean)
 				}
 				setPhase("responding")
-				c.publish(events.Event{
-					Type:     "text_delta",
-					UserID:   user.ID,
-					ThreadID: th.ID,
-					TurnID:   turnID,
-					Payload:  map[string]any{"item_id": assistant.ID, "delta": clean},
-				})
+				c.publishAgui(user.ID, th.ID, turnID, stream.OnText(clean))
 			case EventToolStart:
 				step := ev.Step
 				step.Args = redact.Value(step.Args)
@@ -376,13 +362,7 @@ func (c *Coordinator) executeTurn(
 				}
 				timeline = appendTimelineTool(timeline, step.ID)
 				setPhase("tool")
-				c.publish(events.Event{
-					Type:     "tool_start",
-					UserID:   user.ID,
-					ThreadID: th.ID,
-					TurnID:   turnID,
-					Payload:  map[string]any{"item_id": assistant.ID, "step": step},
-				})
+				c.publishAgui(user.ID, th.ID, turnID, stream.OnToolStart(step.ID, step.Name, step.Args))
 			case EventToolEnd:
 				step := ev.Step
 				step.Done = true
@@ -423,13 +403,7 @@ func (c *Coordinator) executeTurn(
 					steps = append(steps, step)
 					timeline = appendTimelineTool(timeline, step.ID)
 				}
-				c.publish(events.Event{
-					Type:     "tool_end",
-					UserID:   user.ID,
-					ThreadID: th.ID,
-					TurnID:   turnID,
-					Payload:  map[string]any{"item_id": assistant.ID, "step": step},
-				})
+				c.publishAgui(user.ID, th.ID, turnID, stream.OnToolEnd(step.ID, step.Name, step.Args, step.Output, step.IsError))
 				persistPartial()
 			}
 		},
@@ -443,18 +417,14 @@ func (c *Coordinator) executeTurn(
 		textBuf.WriteString(clean)
 		timeline = appendTimelineText(timeline, "text", clean)
 		setPhase("responding")
-		c.publish(events.Event{
-			Type:     "text_delta",
-			UserID:   user.ID,
-			ThreadID: th.ID,
-			TurnID:   turnID,
-			Payload:  map[string]any{"item_id": assistant.ID, "delta": clean},
-		})
+		c.publishAgui(user.ID, th.ID, turnID, stream.OnText(clean))
 	}
 	if thinkBuf.Len() == 0 && res.Thinking != "" {
 		clean := redact.Text(res.Thinking)
 		thinkBuf.WriteString(clean)
 		timeline = appendTimelineText(timeline, "thinking", clean)
+		setPhase("thinking")
+		c.publishAgui(user.ID, th.ID, turnID, stream.OnThinking(clean))
 	}
 	if len(steps) == 0 && len(res.Steps) > 0 {
 		for _, st := range res.Steps {
@@ -473,6 +443,7 @@ func (c *Coordinator) executeTurn(
 			}
 			steps = append(steps, st)
 			timeline = appendTimelineTool(timeline, st.ID)
+			c.publishAgui(user.ID, th.ID, turnID, stream.OnToolEnd(st.ID, st.Name, st.Args, st.Output, st.IsError))
 		}
 	}
 
@@ -498,6 +469,7 @@ func (c *Coordinator) executeTurn(
 	}
 
 	_ = c.st.UpsertThreadItem(assistant)
+	c.publishAgui(user.ID, th.ID, turnID, stream.Finish(assistant.Status, assistant.Error))
 	c.publish(events.Event{
 		Type:     "turn_done",
 		UserID:   user.ID,
@@ -587,6 +559,18 @@ func (c *Coordinator) resolveEnabledProfile(id string) (model.EngineProfile, err
 func (c *Coordinator) publish(ev events.Event) {
 	if c.bus != nil {
 		c.bus.Publish(ev)
+	}
+}
+
+func (c *Coordinator) publishAgui(userID, threadID, turnID string, evs []agui.Event) {
+	for _, ev := range evs {
+		c.publish(events.Event{
+			Type:     "agui",
+			UserID:   userID,
+			ThreadID: threadID,
+			TurnID:   turnID,
+			Payload:  ev,
+		})
 	}
 }
 

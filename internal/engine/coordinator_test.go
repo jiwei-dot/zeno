@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jiwei/agent-sandbox/internal/agui"
 	"github.com/jiwei/agent-sandbox/internal/config"
 	"github.com/jiwei/agent-sandbox/internal/events"
 	"github.com/jiwei/agent-sandbox/internal/lease"
@@ -324,6 +325,43 @@ func TestGrokSilentAssistantIsNotDropped(t *testing.T) {
 	}
 }
 
+func TestGrokSkipsReplayedTextDelta(t *testing.T) {
+	p := &grokStreamParser{}
+	sent := "上一版又丑又是静图。我按这个意见重画。"
+	p.consumeLine([]byte(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"`+sent+`"}}}`), nil)
+	p.consumeLine([]byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"`+sent+`"}]}}`), nil)
+	p.consumeLine([]byte(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"`+sent+`"}}}`), nil)
+	if p.text.String() != sent {
+		t.Fatalf("replayed grok text: %q", p.text.String())
+	}
+}
+
+func TestGrokACPThoughtMessageAndUseTool(t *testing.T) {
+	p := &grokStreamParser{}
+	var got []StreamEvent
+	emit := func(ev StreamEvent) { got = append(got, ev) }
+	p.consumeLine([]byte(`{"method":"session/update","params":{"sessionId":"grok-acp-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"plan"}}}}`), emit)
+	p.consumeLine([]byte(`{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}`), emit)
+	p.consumeLine([]byte(`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"search_tool","rawInput":{"query":"file_list"}}}}`), emit)
+	p.consumeLine([]byte(`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c2","title":"use_tool","rawInput":{"tool_name":"cloud_computer__file_list","tool_input":{"path":"/workspace"}}}}}`), emit)
+	p.consumeLine([]byte(`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"completed","title":"cloud_computer__file_list","rawInput":{"tool_name":"cloud_computer__file_list","tool_input":{"path":"/workspace"}},"rawOutput":{"type":"MCP","output":{"OkayOutput":"README.txt"}}}}}`), emit)
+	if p.sessionID != "grok-acp-1" {
+		t.Fatalf("session %q", p.sessionID)
+	}
+	if p.thinking.String() != "plan" || p.text.String() != "hello" {
+		t.Fatalf("acp text thinking=%q text=%q", p.thinking.String(), p.text.String())
+	}
+	if len(p.steps) != 1 || p.steps[0].Name != "file_list" || !p.steps[0].Done || p.steps[0].Output != "README.txt" {
+		t.Fatalf("acp tool %+v", p.steps)
+	}
+	if args, _ := p.steps[0].Args.(map[string]any); args["path"] != "/workspace" {
+		t.Fatalf("acp args %#v", p.steps[0].Args)
+	}
+	if countKind(got, EventThinkingDelta) != 1 || countKind(got, EventTextDelta) != 1 || countKind(got, EventToolStart) != 1 || countKind(got, EventToolEnd) != 1 {
+		t.Fatalf("acp events %+v", got)
+	}
+}
+
 func TestAntigravityCallMCPToolUnwrap(t *testing.T) {
 	a := &AntigravityAdapter{}
 	var text, think strings.Builder
@@ -442,15 +480,14 @@ func TestCoordinatorTimelinePhaseAndPartialPersist(t *testing.T) {
 		t.Fatalf("StartTurn: %v", err)
 	}
 
-	var phases []string
+	var kinds []string
 	timeout := time.After(3 * time.Second)
 	for {
 		select {
 		case ev := <-ch:
-			if ev.Type == "turn_phase" {
-				payload, _ := ev.Payload.(map[string]any)
-				if phase, _ := payload["phase"].(string); phase != "" {
-					phases = append(phases, phase)
+			if ev.Type == "agui" {
+				if kind := aguiEventType(ev.Payload); kind != "" {
+					kinds = append(kinds, kind)
 				}
 			}
 			if ev.Type == "turn_done" {
@@ -461,9 +498,11 @@ func TestCoordinatorTimelinePhaseAndPartialPersist(t *testing.T) {
 		}
 	}
 finished:
-	wantPhases := []string{"thinking", "responding", "tool", "responding"}
-	if strings.Join(phases, ",") != strings.Join(wantPhases, ",") {
-		t.Fatalf("turn_phase sequence: %v", phases)
+	joined := strings.Join(kinds, ",")
+	for _, kind := range []string{"RUN_STARTED", "REASONING_MESSAGE_CONTENT", "TEXT_MESSAGE_CONTENT", "TOOL_CALL_START", "TOOL_CALL_RESULT", "ACTIVITY_SNAPSHOT", "RUN_FINISHED"} {
+		if !strings.Contains(joined, kind) {
+			t.Fatalf("missing %s in %v", kind, kinds)
+		}
 	}
 	items, err := st.ListThreadItems(th.ID)
 	if err != nil {
@@ -490,6 +529,19 @@ finished:
 	}
 	if args, _ := assistant.Steps[0].Args.(map[string]any); args["cmd"] != "ls" || assistant.Steps[0].Output != "a.txt" {
 		t.Fatalf("final step payload: %+v", assistant.Steps[0])
+	}
+}
+
+func aguiEventType(payload any) string {
+	switch ev := payload.(type) {
+	case agui.Event:
+		kind, _ := ev["type"].(string)
+		return kind
+	case map[string]any:
+		kind, _ := ev["type"].(string)
+		return kind
+	default:
+		return ""
 	}
 }
 
