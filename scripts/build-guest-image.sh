@@ -142,7 +142,7 @@ write_files:
       Version=1.0
       Type=Application
       Name=Google Chrome
-      Exec=google-chrome --no-sandbox --test-type --disable-dev-shm-usage --disable-gpu --no-first-run --user-data-dir=/workspace/.chrome
+      Exec=google-chrome --no-sandbox --test-type --disable-dev-shm-usage --disable-gpu --no-first-run --disable-features=Translate --user-data-dir=/workspace/.chrome --remote-debugging-port=9222
       Icon=google-chrome
       Terminal=false
   - path: /home/ubuntu/Desktop/terminal.desktop

@@ -2,96 +2,141 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// Config defines runtime settings for the control plane and VM slots.
+// Config holds control-plane runtime settings for Zeno v2.
 type Config struct {
-	ListenAddr         string
-	DataDir            string
-	BaseImage          string
-	Driver             string // "qemu", "docker", or "mock"
-	MaxSlots           int
-	MemoryMB           int
-	VCPUs              int
-	EnableKVM          bool
-	EnableBalloon      bool
-	BaseAgentPort      int
-	BaseVNCPort        int
-	IdleSuspend        time.Duration
-	FastPause          bool
-	PublicURL          string
-	TenantDefaultSlots int
-	DefaultUsers       []string
-	AdminEmails        []string
+	ListenAddr       string
+	DataDir          string
+	WorkDir          string
+	PublicURL        string
+	DesktopImage     string
+	MemoryMB         int
+	CPUs             string
+	MaxWarmSandboxes int
+	IdleFreeze       time.Duration
+	IdleStop         time.Duration
+	MasterKeyFile    string
+	AdminEmails      []string
+	ProxyPort        int
+	MCPPort          int
+	ClaudeBin        string
+	CodexBin         string
+	AntigravityBin   string
+	AntigravityDir   string
+	GrokBin          string
+	MaxUsers         int
 }
 
-// Default returns configuration populated from environment variables with safe local defaults.
+// Default builds Config from environment variables and auto-detected local binaries.
 func Default() Config {
-	dataDir := envStrAny("ZENO_DATA_DIR", "SANDBOX_DATA_DIR", "./data")
-	absData, err := filepath.Abs(dataDir)
-	if err == nil {
-		dataDir = absData
+	dataDir := envStr("ZENO_DATA_DIR", "./data")
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
 	}
 
-	var adminEmails []string
+	home, _ := os.UserHomeDir()
+	masterKey := envStr("ZENO_MASTER_KEY_FILE", "")
+	if masterKey == "" {
+		if home != "" {
+			masterKey = filepath.Join(home, ".config", "zeno", "master.key")
+		} else {
+			masterKey = filepath.Join(os.TempDir(), "zeno-master.key")
+		}
+	}
+
+	var admins []string
 	for _, raw := range strings.Split(os.Getenv("ZENO_ADMIN_EMAILS"), ",") {
 		if e := strings.ToLower(strings.TrimSpace(raw)); e != "" {
-			adminEmails = append(adminEmails, e)
+			admins = append(admins, e)
 		}
 	}
 
 	return Config{
-		ListenAddr:         envStrAny("ZENO_ADDR", "SANDBOX_ADDR", ":8090"),
-		DataDir:            dataDir,
-		BaseImage:          envStrAny("ZENO_BASE_IMAGE", "SANDBOX_BASE_IMAGE", filepath.Join(dataDir, "images", "base.qcow2")),
-		Driver:             envStrAny("ZENO_DRIVER", "SANDBOX_DRIVER", "mock"),
-		MaxSlots:           envIntAny("ZENO_MAX_SLOTS", "SANDBOX_MAX_SLOTS", 2),
-		MemoryMB:           envIntAny("ZENO_MEMORY_MB", "SANDBOX_MEMORY_MB", 1536),
-		VCPUs:              envIntAny("ZENO_VCPUS", "SANDBOX_VCPUS", 2),
-		EnableKVM:          envBoolAny("ZENO_KVM", "SANDBOX_KVM", true),
-		EnableBalloon:      envBoolAny("ZENO_BALLOON", "SANDBOX_BALLOON", true),
-		BaseAgentPort:      envIntAny("ZENO_BASE_AGENT_PORT", "SANDBOX_BASE_AGENT_PORT", 18100),
-		BaseVNCPort:        envIntAny("ZENO_BASE_VNC_PORT", "SANDBOX_BASE_VNC_PORT", 5910),
-		IdleSuspend:        time.Duration(envIntAny("ZENO_IDLE_SUSPEND_SEC", "SANDBOX_IDLE_SUSPEND_SEC", 600)) * time.Second,
-		FastPause:          envBoolAny("ZENO_FAST_PAUSE", "SANDBOX_FAST_PAUSE", true),
-		PublicURL:          strings.TrimRight(strings.TrimSpace(envStrAny("ZENO_PUBLIC_URL", "SANDBOX_PUBLIC_URL", "")), "/"),
-		TenantDefaultSlots: envIntAny("ZENO_TENANT_DEFAULT_SLOTS", "SANDBOX_TENANT_DEFAULT_SLOTS", 2),
-		DefaultUsers:       nil,
-		AdminEmails:        adminEmails,
+		ListenAddr:       envStr("ZENO_ADDR", "127.0.0.1:8090"),
+		DataDir:          dataDir,
+		PublicURL:        strings.TrimRight(strings.TrimSpace(envStr("ZENO_PUBLIC_URL", "")), "/"),
+		DesktopImage:     envStr("ZENO_DESKTOP_IMAGE", "agent-sandbox-desktop:latest"),
+		MemoryMB:         envInt("ZENO_MEMORY_MB", 1536),
+		CPUs:             envStr("ZENO_CPUS", "2"),
+		MaxWarmSandboxes: envInt("ZENO_MAX_WARM", 3),
+		IdleFreeze:       time.Duration(envInt("ZENO_IDLE_FREEZE_SEC", 600)) * time.Second,
+		IdleStop:         time.Duration(envInt("ZENO_IDLE_STOP_SEC", 3600)) * time.Second,
+		MasterKeyFile:    masterKey,
+		AdminEmails:      admins,
+		ProxyPort:        envInt("ZENO_PROXY_PORT", 8091),
+		MCPPort:          envInt("ZENO_MCP_PORT", 8092),
+		ClaudeBin:        envStr("ZENO_CLAUDE_BIN", findBinary("claude", filepath.Join(home, ".local", "bin", "claude"), filepath.Join(home, ".local", "node", "bin", "claude"), filepath.Join(home, ".claude", "local", "claude"))),
+		CodexBin:         envStr("ZENO_CODEX_BIN", findBinary("codex", filepath.Join(home, ".local", "node", "bin", "codex"))),
+		AntigravityBin:   envStr("ZENO_ANTIGRAVITY_BIN", findAntigravityBin(home)),
+		AntigravityDir:   envStr("ZENO_ANTIGRAVITY_DIR", findAntigravityDir(home)),
+		GrokBin:          envStr("ZENO_GROK_BIN", findBinary("grok", filepath.Join(home, ".local", "bin", "grok"), filepath.Join(home, ".grok", "bin", "grok"))),
+		MaxUsers:         envInt("ZENO_MAX_USERS", 10),
 	}
 }
 
-func envStrAny(k1, k2, def string) string {
-	if v := os.Getenv(k1); v != "" {
-		return v
+func findBinary(name string, fallbacks ...string) string {
+	if p, err := exec.LookPath(name); err == nil {
+		return p
 	}
-	if v := os.Getenv(k2); v != "" {
-		return v
-	}
-	return def
-}
-
-func envIntAny(k1, k2 string, def int) int {
-	for _, k := range []string{k1, k2} {
-		if v := os.Getenv(k); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				return n
-			}
+	for _, f := range fallbacks {
+		if f == "" {
+			continue
+		}
+		if st, err := os.Stat(f); err == nil && !st.IsDir() {
+			return f
 		}
 	}
+	return ""
+}
+
+func findAntigravityBin(home string) string {
+	if p := findBinary("antigravity"); p != "" {
+		return p
+	}
+	if home == "" {
+		return ""
+	}
+	pattern := filepath.Join(home, ".t3", "tools", "antigravity-acp", "linux-*", "versions", "*", "antigravity")
+	matches, _ := filepath.Glob(pattern)
+	if len(matches) == 0 {
+		return ""
+	}
+	sort.Strings(matches)
+	return matches[len(matches)-1]
+}
+
+func findAntigravityDir(home string) string {
+	if home == "" {
+		return ""
+	}
+	pattern := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*")
+	matches, _ := filepath.Glob(pattern)
+	for _, m := range matches {
+		if st, err := os.Stat(m); err == nil && st.IsDir() {
+			return m
+		}
+	}
+	return filepath.Join(home, ".gemini")
+}
+
+func envStr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
 	return def
 }
 
-func envBoolAny(k1, k2 string, def bool) bool {
-	for _, k := range []string{k1, k2} {
-		if v := os.Getenv(k); v != "" {
-			if b, err := strconv.ParseBool(v); err == nil {
-				return b
-			}
+func envInt(key string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
 		}
 	}
 	return def

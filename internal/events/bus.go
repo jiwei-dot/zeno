@@ -3,88 +3,76 @@ package events
 import (
 	"sync"
 	"time"
-
-	"github.com/jiwei/agent-sandbox/internal/model"
 )
 
-const historyLimit = 80
-
-// Bus distributes sandbox and cluster events to WebSocket subscribers.
-type Bus struct {
-	mu      sync.RWMutex
-	subs    map[string]map[chan model.Event]struct{}
-	history map[string][]model.Event
+// Event represents a real-time update pushed to a user's connected browser clients.
+type Event struct {
+	Type      string    `json:"type"`
+	UserID    string    `json:"user_id"`
+	ThreadID  string    `json:"thread_id,omitempty"`
+	TurnID    string    `json:"turn_id,omitempty"`
+	Timestamp time.Time `json:"timestamp"`
+	Payload   any       `json:"payload,omitempty"`
 }
 
-// NewBus creates a new in-memory event bus.
+type subscriber struct {
+	id uint64
+	ch chan Event
+}
+
+// Bus provides per-user non-blocking event broadcasting over WebSockets.
+type Bus struct {
+	mu     sync.RWMutex
+	nextID uint64
+	subs   map[string]map[uint64]subscriber
+}
+
 func NewBus() *Bus {
 	return &Bus{
-		subs:    make(map[string]map[chan model.Event]struct{}),
-		history: make(map[string][]model.Event),
+		subs: make(map[string]map[uint64]subscriber),
 	}
 }
 
-// Publish emits an event to subscribers of ev.UserID and global ("*") listeners.
-func (b *Bus) Publish(ev model.Event) {
+// Subscribe registers a listener for events scoped to userID.
+func (b *Bus) Subscribe(userID string) (<-chan Event, func()) {
+	b.mu.Lock()
+	b.nextID++
+	id := b.nextID
+	ch := make(chan Event, 256)
+	if b.subs[userID] == nil {
+		b.subs[userID] = make(map[uint64]subscriber)
+	}
+	b.subs[userID][id] = subscriber{id: id, ch: ch}
+	b.mu.Unlock()
+
+	cancel := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if group := b.subs[userID]; group != nil {
+			if sub, ok := group[id]; ok {
+				close(sub.ch)
+				delete(group, id)
+			}
+			if len(group) == 0 {
+				delete(b.subs, userID)
+			}
+		}
+	}
+	return ch, cancel
+}
+
+// Publish sends an event to all active subscribers for ev.UserID.
+func (b *Bus) Publish(ev Event) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now()
 	}
-
-	b.mu.Lock()
-	// Keep ephemeral streaming deltas and cursor telemetry out of history so they
-	// don't evict durable chat messages, tool calls, and state milestones.
-	if ev.Type != "brain_delta" && ev.Type != "brain_thinking_delta" && ev.Type != "cursor_action" {
-		h := append(b.history[ev.UserID], ev)
-		if len(h) > historyLimit {
-			h = h[len(h)-historyLimit:]
-		}
-		b.history[ev.UserID] = h
-	}
-
-	targets := make([]chan model.Event, 0, len(b.subs[ev.UserID])+len(b.subs["*"]))
-	for ch := range b.subs[ev.UserID] {
-		targets = append(targets, ch)
-	}
-	if ev.UserID != "*" {
-		for ch := range b.subs["*"] {
-			targets = append(targets, ch)
-		}
-	}
-	b.mu.Unlock()
-
-	for _, ch := range targets {
+	b.mu.RLock()
+	group := b.subs[ev.UserID]
+	for _, sub := range group {
 		select {
-		case ch <- ev:
+		case sub.ch <- ev:
 		default:
-			// Drop if subscriber is too slow to avoid blocking scheduler or MCP calls.
 		}
 	}
-}
-
-// Subscribe returns recent history for key ("*" or a userID), an event channel, and an unsubscribe func.
-func (b *Bus) Subscribe(key string) ([]model.Event, <-chan model.Event, func()) {
-	ch := make(chan model.Event, 64)
-
-	b.mu.Lock()
-	if b.subs[key] == nil {
-		b.subs[key] = make(map[chan model.Event]struct{})
-	}
-	b.subs[key][ch] = struct{}{}
-
-	hist := make([]model.Event, len(b.history[key]))
-	copy(hist, b.history[key])
-	b.mu.Unlock()
-
-	unsub := func() {
-		b.mu.Lock()
-		if set, ok := b.subs[key]; ok {
-			delete(set, ch)
-			if len(set) == 0 {
-				delete(b.subs, key)
-			}
-		}
-		b.mu.Unlock()
-	}
-
-	return hist, ch, unsub
+	b.mu.RUnlock()
 }

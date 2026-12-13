@@ -9,56 +9,28 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"path/filepath"
 	"strings"
-	"time"
 
-	"github.com/jiwei/agent-sandbox/internal/agentcred"
-	"github.com/jiwei/agent-sandbox/internal/driver"
 	"github.com/jiwei/agent-sandbox/internal/events"
+	"github.com/jiwei/agent-sandbox/internal/lease"
 	"github.com/jiwei/agent-sandbox/internal/model"
 	"github.com/jiwei/agent-sandbox/internal/redact"
-	"github.com/jiwei/agent-sandbox/internal/scheduler"
+	"github.com/jiwei/agent-sandbox/internal/sandbox"
+	"github.com/jiwei/agent-sandbox/internal/store"
 )
 
-// Server exposes cloud-computer tools over JSON-RPC 2.0 MCP (Streamable HTTP)
-// and transparently wakes suspended user sandboxes before forwarding calls.
+// Server exposes cloud-computer tools over JSON-RPC 2.0 Streamable HTTP MCP.
+// Caller identity is derived strictly from the lease Bearer token.
 type Server struct {
-	sched *scheduler.Scheduler
-	drv   driver.SandboxDriver
-	bus   *events.Bus
-	creds *agentcred.Store
+	st     *store.Store
+	leases *lease.Store
+	sb     *sandbox.Manager
+	bus    *events.Bus
 }
 
-// NewServer creates a host-side MCP gateway bound to the scheduler and driver.
-func NewServer(sched *scheduler.Scheduler, drv driver.SandboxDriver, bus *events.Bus) *Server {
-	return &Server{
-		sched: sched,
-		drv:   drv,
-		bus:   bus,
-		creds: agentcred.New(),
-	}
-}
-
-// SetCreds shares the credential store with the model proxy.
-func (s *Server) SetCreds(creds *agentcred.Store) {
-	if creds != nil {
-		s.creds = creds
-	}
-}
-
-// Issue binds a container credential to one user and one tenant.
-func (s *Server) Issue(userID, tenantID string) (string, error) {
-	return s.creds.Issue(userID, tenantID)
-}
-
-// Revoke drops a container credential.
-func (s *Server) Revoke(token string) {
-	s.creds.Revoke(token)
-}
-
-// Creds returns the store shared with the model proxy.
-func (s *Server) Creds() *agentcred.Store {
-	return s.creds
+func NewServer(st *store.Store, leases *lease.Store, sb *sandbox.Manager, bus *events.Bus) *Server {
+	return &Server{st: st, leases: leases, sb: sb, bus: bus}
 }
 
 type rpcRequest struct {
@@ -85,22 +57,24 @@ type toolCallParams struct {
 	Arguments map[string]any `json:"arguments"`
 }
 
-// ServeHTTP handles POST /mcp JSON-RPC requests.
-// The user comes only from a container credential. Query, header, and argument user ids are ignored.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "POST /mcp required for JSON-RPC", http.StatusMethodNotAllowed)
+		http.Error(w, "POST /mcp required", http.StatusMethodNotAllowed)
 		return
 	}
-	id, ok := s.creds.Lookup(bearerToken(r))
+	id, ok := s.leases.Lookup(bearerToken(r))
 	if !ok || id.UserID == "" {
 		http.Error(w, "credential required", http.StatusUnauthorized)
 		return
 	}
-	userID := id.UserID
+	user, err := s.st.GetUserByID(id.UserID)
+	if err != nil {
+		http.Error(w, "credential required", http.StatusUnauthorized)
+		return
+	}
 
 	var req rpcRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
 		writeRPC(w, http.StatusBadRequest, rpcResponse{
 			JSONRPC: "2.0",
 			Error:   &rpcError{Code: -32700, Message: "invalid JSON: " + err.Error()},
@@ -115,23 +89,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
-				"capabilities": map[string]any{
-					"tools": map[string]any{"listChanged": false},
-				},
-				"serverInfo": map[string]any{
-					"name":    "zeno-desktop",
-					"version": "0.1.0",
-				},
+				"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+				"serverInfo":      map[string]any{"name": "zeno-cloud-computer", "version": "2.0.0"},
 			},
 		})
 	case "notifications/initialized":
 		w.WriteHeader(http.StatusAccepted)
 	case "ping":
-		writeRPC(w, http.StatusOK, rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result:  map[string]any{},
-		})
+		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 	case "tools/list":
 		writeRPC(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
@@ -144,29 +109,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeRPC(w, http.StatusBadRequest, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
+				Error:   &rpcError{Code: -32602, Message: "invalid params"},
 			})
 			return
 		}
-		res, err := s.ExecuteTool(r.Context(), userID, params.Name, params.Arguments)
+		res, err := s.executeTool(r.Context(), user, id.ThreadID, params.Name, params.Arguments)
 		if err != nil {
 			writeRPC(w, http.StatusOK, rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Result: map[string]any{
 					"isError": true,
-					"content": []map[string]any{
-						{"type": "text", "text": redact.Text(err.Error())},
-					},
+					"content": []map[string]any{{"type": "text", "text": redact.Text(err.Error())}},
 				},
 			})
 			return
 		}
-		writeRPC(w, http.StatusOK, rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result:  res,
-		})
+		writeRPC(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 	default:
 		writeRPC(w, http.StatusOK, rpcResponse{
 			JSONRPC: "2.0",
@@ -176,118 +135,86 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ExecuteTool acquires the user's sandbox (waking from snapshot if suspended),
-// dispatches the tool call, broadcasts live events to watchers, and releases exec lock.
-func (s *Server) ExecuteTool(ctx context.Context, userID, name string, args map[string]any) (map[string]any, error) {
-	if userID == "" {
-		return nil, fmt.Errorf("credential required")
+func (s *Server) executeTool(ctx context.Context, user model.User, threadID, name string, args map[string]any) (map[string]any, error) {
+	if args == nil {
+		args = map[string]any{}
 	}
-
-	s.emit(model.Event{
-		Timestamp: time.Now(),
-		UserID:    userID,
-		Type:      "tool_start",
-		Tool:      name,
-		Message:   fmt.Sprintf("running %s", name),
-		Data:      args,
-	})
-
-	sb, err := s.sched.AcquireForExec(ctx, userID)
-	if err != nil {
-		s.emit(model.Event{
-			Timestamp: time.Now(),
-			UserID:    userID,
-			Type:      "tool_result",
-			Tool:      name,
-			Message:   "error: " + err.Error(),
-		})
-		return nil, err
-	}
-	defer s.sched.ReleaseExec(userID)
-
 	switch name {
 	case "bash_exec":
-		cmd := strArg(args, "cmd")
-		workdir := strArg(args, "workdir")
-		timeoutSec := intArg(args, "timeout_sec")
-		res, err := s.drv.Exec(ctx, sb, model.ExecRequest{
-			Cmd:        cmd,
-			Workdir:    workdir,
-			TimeoutSec: timeoutSec,
+		s.publishCursor(user.ID, threadID, map[string]any{"action": "activity", "label": "运行命令"})
+		res, err := s.sb.Exec(ctx, user, model.ExecRequest{
+			Cmd:        strArg(args, "cmd"),
+			Workdir:    strArg(args, "workdir"),
+			TimeoutSec: intArg(args, "timeout_sec"),
 		})
 		if err != nil {
 			return nil, err
 		}
-		s.emit(model.Event{
-			Timestamp: time.Now(),
-			UserID:    userID,
-			Type:      "tool_output",
-			Tool:      name,
-			Message:   fmt.Sprintf("$ %s (exit=%d, %dms)", cmd, res.ExitCode, res.DurationMs),
-			Data:      res,
-		})
-		outText := fmt.Sprintf("exit_code: %d\nstdout:\n%s", res.ExitCode, res.Stdout)
-		if res.Stderr != "" {
-			outText += "\nstderr:\n" + res.Stderr
-		}
-		return textResult(outText), nil
+		txt := fmt.Sprintf("exit_code: %d\nduration_ms: %d\nstdout:\n%s\nstderr:\n%s",
+			res.ExitCode, res.DurationMs, redact.Text(res.Stdout), redact.Text(res.Stderr))
+		return textResult(txt, res.ExitCode != 0), nil
 
 	case "file_read":
-		res, err := s.drv.ReadFile(ctx, sb, model.FileReadRequest{
-			Path:      strArg(args, "path"),
+		path := strArg(args, "path")
+		s.publishCursor(user.ID, threadID, map[string]any{"action": "activity", "label": fileActivity("读取", path)})
+		res, err := s.sb.ReadFile(ctx, user, model.FileReadRequest{
+			Path:      path,
 			StartLine: intArg(args, "start_line"),
 			EndLine:   intArg(args, "end_line"),
 		})
 		if err != nil {
 			return nil, err
 		}
-		s.emit(model.Event{
-			Timestamp: time.Now(),
-			UserID:    userID,
-			Type:      "tool_result",
-			Tool:      name,
-			Message:   fmt.Sprintf("read %s (%d lines)", res.Path, res.Lines),
-		})
-		return textResult(res.Content), nil
+		return textResult(redact.Text(res.Content), false), nil
 
 	case "file_write":
 		path := strArg(args, "path")
-		content := strArg(args, "content")
-		if err := s.drv.WriteFile(ctx, sb, model.FileWriteRequest{
+		s.publishCursor(user.ID, threadID, map[string]any{"action": "activity", "label": fileActivity("写入", path)})
+		err := s.sb.WriteFile(ctx, user, model.FileWriteRequest{
 			Path:    path,
-			Content: content,
-		}); err != nil {
-			return nil, err
-		}
-		s.emit(model.Event{
-			Timestamp: time.Now(),
-			UserID:    userID,
-			Type:      "tool_result",
-			Tool:      name,
-			Message:   fmt.Sprintf("wrote %s (%d bytes)", path, len(content)),
+			Content: strArg(args, "content"),
 		})
-		return textResult("wrote " + path), nil
-
-	case "file_list":
-		entries, err := s.drv.ListFiles(ctx, sb, strArg(args, "path"))
 		if err != nil {
 			return nil, err
 		}
-		raw, _ := json.MarshalIndent(entries, "", "  ")
-		s.emit(model.Event{
-			Timestamp: time.Now(),
-			UserID:    userID,
-			Type:      "tool_result",
-			Tool:      name,
-			Message:   fmt.Sprintf("listed %d entries", len(entries)),
-		})
-		return textResult(string(raw)), nil
+		return textResult("ok", false), nil
 
-	case "browser_open", "browser_move", "browser_click", "browser_double_click", "browser_right_click", "browser_drag", "browser_scroll", "browser_type", "browser_key", "browser_screenshot":
-		action := name[len("browser_"):]
+	case "file_list":
+		s.publishCursor(user.ID, threadID, map[string]any{"action": "activity", "label": "列出目录"})
+		entries, err := s.sb.ListFiles(ctx, user, strArg(args, "path"))
+		if err != nil {
+			return nil, err
+		}
+		b, _ := json.MarshalIndent(entries, "", "  ")
+		return textResult(string(b), false), nil
+
+	case "browser":
 		req := model.BrowserActionRequest{
-			Action: action,
+			Action: strArg(args, "action"),
 			URL:    strArg(args, "url"),
+			Ref:    strArg(args, "ref"),
+			Text:   strArg(args, "text"),
+			Clear:  boolArg(args, "clear"),
+			Key:    strArg(args, "key"),
+			DeltaX: intArg(args, "delta_x"),
+			DeltaY: intArg(args, "delta_y"),
+		}
+		res, err := s.sb.BrowserAction(ctx, user, req)
+		if err != nil {
+			return nil, err
+		}
+		s.emitBrowserCursor(user.ID, threadID, req, res)
+		if res.ScreenshotB64 != "" {
+			raw, decErr := base64.StdEncoding.DecodeString(res.ScreenshotB64)
+			if decErr == nil {
+				return imageResult(raw, redact.Text(res.Message)), nil
+			}
+		}
+		return textResult(redact.Text(browserText(res)), !res.OK), nil
+
+	case "desktop":
+		req := model.DesktopActionRequest{
+			Action: strArg(args, "action"),
 			X:      intArg(args, "x"),
 			Y:      intArg(args, "y"),
 			ToX:    intArg(args, "to_x"),
@@ -297,268 +224,186 @@ func (s *Server) ExecuteTool(ctx context.Context, userID, name string, args map[
 			Text:   strArg(args, "text"),
 			Key:    strArg(args, "key"),
 		}
-
-		// Broadcast immediate cursor/action telemetry so frontend virtual cursor glides in real time.
-		if action != "screenshot" {
-			s.emit(model.Event{
-				Timestamp: time.Now(),
-				UserID:    userID,
-				Type:      "cursor_action",
-				Tool:      name,
-				Message:   action,
-				Data:      req,
-			})
-		}
-
-		res, err := s.drv.BrowserAction(ctx, sb, req)
+		s.publishCursor(user.ID, threadID, desktopCursorPayload(req))
+		res, err := s.sb.DesktopAction(ctx, user, req)
 		if err != nil {
 			return nil, err
 		}
-		shotB64, shotMime := compressScreenshotToJPEG(res.ScreenshotB64, 72)
-		if shotB64 != "" {
-			s.emit(model.Event{
-				Timestamp: time.Now(),
-				UserID:    userID,
-				Type:      "screenshot",
-				Tool:      name,
-				Message:   res.Message,
-				Data: map[string]any{
-					"image_b64": shotB64,
-					"mime_type": shotMime,
-					"url":       res.URL,
-					"action":    action,
-					"x":         req.X,
-					"y":         req.Y,
-					"to_x":      req.ToX,
-					"to_y":      req.ToY,
-					"delta_y":   req.DeltaY,
-				},
-			})
+		if res.ScreenshotB64 != "" {
+			raw, decErr := base64.StdEncoding.DecodeString(res.ScreenshotB64)
+			if decErr == nil {
+				return imageResult(raw, redact.Text(res.Message)), nil
+			}
 		}
-		content := []map[string]any{
-			{"type": "text", "text": fmt.Sprintf("%s (url=%s)", res.Message, res.URL)},
-		}
-		if shotB64 != "" {
-			content = append(content, map[string]any{
-				"type":     "image",
-				"data":     shotB64,
-				"mimeType": shotMime,
-			})
-		}
-		return map[string]any{"content": content}, nil
+		return textResult(redact.Text(res.Message), !res.OK), nil
 
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
 }
 
-func toolDefinitions() []map[string]any {
-	return []map[string]any{
-		{
-			"name":        "bash_exec",
-			"description": "Execute a shell command inside the user's isolated cloud computer workspace.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"cmd":         map[string]any{"type": "string", "description": "Shell command to run"},
-					"workdir":     map[string]any{"type": "string", "description": "Optional relative working directory"},
-					"timeout_sec": map[string]any{"type": "integer", "description": "Timeout in seconds"},
-				},
-				"required": []string{"cmd"},
-			},
-		},
-		{
-			"name":        "file_read",
-			"description": "Read a file inside the user's cloud computer workspace.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path":       map[string]any{"type": "string"},
-					"start_line": map[string]any{"type": "integer"},
-					"end_line":   map[string]any{"type": "integer"},
-				},
-				"required": []string{"path"},
-			},
-		},
-		{
-			"name":        "file_write",
-			"description": "Write or overwrite a file inside the user's cloud computer workspace.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path":    map[string]any{"type": "string"},
-					"content": map[string]any{"type": "string"},
-				},
-				"required": []string{"path", "content"},
-			},
-		},
-		{
-			"name":        "file_list",
-			"description": "List files and directories inside the user's cloud computer workspace.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"path": map[string]any{"type": "string"},
-				},
-			},
-		},
-		{
-			"name":        "browser_open",
-			"description": "Open a URL in the cloud computer Google Chrome browser (1280x800 display) and return a screenshot.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"url": map[string]any{"type": "string"},
-				},
-				"required": []string{"url"},
-			},
-		},
-		{
-			"name":        "browser_move",
-			"description": "Smoothly move the mouse cursor to (x, y) on the 1280x800 desktop.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"x": map[string]any{"type": "integer"},
-					"y": map[string]any{"type": "integer"},
-				},
-				"required": []string{"x", "y"},
-			},
-		},
-		{
-			"name":        "browser_click",
-			"description": "Smoothly move to (x, y) on the 1280x800 display and left-click.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"x": map[string]any{"type": "integer"},
-					"y": map[string]any{"type": "integer"},
-				},
-				"required": []string{"x", "y"},
-			},
-		},
-		{
-			"name":        "browser_double_click",
-			"description": "Smoothly move to (x, y) and double-click.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"x": map[string]any{"type": "integer"},
-					"y": map[string]any{"type": "integer"},
-				},
-				"required": []string{"x", "y"},
-			},
-		},
-		{
-			"name":        "browser_right_click",
-			"description": "Smoothly move to (x, y) and right-click.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"x": map[string]any{"type": "integer"},
-					"y": map[string]any{"type": "integer"},
-				},
-				"required": []string{"x", "y"},
-			},
-		},
-		{
-			"name":        "browser_drag",
-			"description": "Drag mouse from (x, y) to (to_x, to_y) on the 1280x800 display.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"x":    map[string]any{"type": "integer"},
-					"y":    map[string]any{"type": "integer"},
-					"to_x": map[string]any{"type": "integer"},
-					"to_y": map[string]any{"type": "integer"},
-				},
-				"required": []string{"x", "y", "to_x", "to_y"},
-			},
-		},
-		{
-			"name":        "browser_scroll",
-			"description": "Scroll the page or scrollable pane at optional (x, y). Positive delta_y scrolls down, negative scrolls up.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"x":       map[string]any{"type": "integer", "description": "Optional x coordinate on 1280x800 display"},
-					"y":       map[string]any{"type": "integer", "description": "Optional y coordinate on 1280x800 display"},
-					"delta_x": map[string]any{"type": "integer", "description": "Horizontal scroll pixels (+ right, - left)"},
-					"delta_y": map[string]any{"type": "integer", "description": "Vertical scroll pixels (+ down, - up, e.g. 400)"},
-				},
-			},
-		},
-		{
-			"name":        "browser_type",
-			"description": "Type text and optionally press a key (e.g. Return) into the focused element.",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"text": map[string]any{"type": "string"},
-					"key":  map[string]any{"type": "string"},
-				},
-			},
-		},
-		{
-			"name":        "browser_key",
-			"description": "Press a key or hotkey combination (e.g. Return, Tab, Escape, Page_Down, ctrl+l, ctrl+c).",
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"key": map[string]any{"type": "string"},
-				},
-				"required": []string{"key"},
-			},
-		},
-		{
-			"name":        "browser_screenshot",
-			"description": "Capture the current 1280x800 cloud computer screen. Avoid calling this right after browser_open/click/type/scroll because those actions already return the latest screenshot.",
-			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
-			},
-		},
+func (s *Server) emitBrowserCursor(userID, threadID string, req model.BrowserActionRequest, res *model.BrowserActionResult) {
+	if res.CursorX > 0 || res.CursorY > 0 {
+		s.publishCursor(userID, threadID, map[string]any{
+			"action": req.Action,
+			"x":      res.CursorX,
+			"y":      res.CursorY,
+			"label":  res.TargetLabel,
+		})
+		return
+	}
+	switch req.Action {
+	case "open", "press", "scroll", "snapshot":
+		s.publishCursor(userID, threadID, map[string]any{
+			"action": "activity",
+			"label":  browserActivityLabel(req),
+		})
 	}
 }
 
-func (s *Server) emit(ev model.Event) {
+func (s *Server) publishCursor(userID, threadID string, payload map[string]any) {
 	if s.bus == nil {
 		return
 	}
-	ev.Message = redact.Text(ev.Message)
-	ev.Data = redact.Value(ev.Data)
-	s.bus.Publish(ev)
+	s.bus.Publish(events.Event{
+		Type:     "cursor_action",
+		UserID:   userID,
+		ThreadID: threadID,
+		Payload:  payload,
+	})
 }
 
-func bearerToken(r *http.Request) string {
-	h := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
-		return strings.TrimSpace(h[7:])
+func browserActivityLabel(req model.BrowserActionRequest) string {
+	switch req.Action {
+	case "open":
+		return "打开网页"
+	case "snapshot":
+		return "读取页面元素"
+	case "press":
+		if key := strings.TrimSpace(req.Key); key != "" {
+			return "按键 " + key
+		}
+		return "按键"
+	case "scroll":
+		return "滚动"
+	default:
+		return req.Action
 	}
-	return ""
+}
+
+func browserText(res *model.BrowserActionResult) string {
+	parts := make([]string, 0, 2)
+	if msg := strings.TrimSpace(res.Message); msg != "" {
+		parts = append(parts, msg)
+	}
+	if snap := strings.TrimSpace(res.Snapshot); snap != "" {
+		parts = append(parts, snap)
+	}
+	if len(parts) == 0 {
+		return "ok"
+	}
+	return strings.Join(parts, "\n")
+}
+
+func desktopCursorPayload(req model.DesktopActionRequest) map[string]any {
+	switch req.Action {
+	case "click", "double_click", "right_click", "drag", "scroll":
+		payload := map[string]any{
+			"action": req.Action,
+			"x":      req.X,
+			"y":      req.Y,
+			"to_x":   req.ToX,
+			"to_y":   req.ToY,
+		}
+		if label := desktopActionLabel(req); label != "" {
+			payload["label"] = label
+		}
+		return payload
+	case "type", "key":
+		payload := map[string]any{"action": req.Action}
+		if label := desktopActionLabel(req); label != "" {
+			payload["label"] = label
+		}
+		return payload
+	default:
+		return map[string]any{"action": "activity", "label": "截图"}
+	}
+}
+
+func desktopActionLabel(req model.DesktopActionRequest) string {
+	switch req.Action {
+	case "type":
+		return clipRunes(req.Text, 24)
+	case "key":
+		return strings.TrimSpace(req.Key)
+	default:
+		return ""
+	}
+}
+
+func fileActivity(prefix, path string) string {
+	base := filepath.Base(strings.TrimSpace(path))
+	if base == "." || base == string(filepath.Separator) || base == "" {
+		return prefix
+	}
+	return prefix + " " + base
+}
+
+func clipRunes(s string, n int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n])
+}
+
+func textResult(text string, isErr bool) map[string]any {
+	return map[string]any{
+		"isError": isErr,
+		"content": []map[string]any{{"type": "text", "text": text}},
+	}
+}
+
+func imageResult(pngBytes []byte, note string) map[string]any {
+	data, mimeType := compressScreenshot(pngBytes)
+	content := []map[string]any{}
+	if note != "" {
+		content = append(content, map[string]any{"type": "text", "text": note})
+	}
+	content = append(content, map[string]any{
+		"type":     "image",
+		"data":     base64.StdEncoding.EncodeToString(data),
+		"mimeType": mimeType,
+	})
+	return map[string]any{
+		"isError": false,
+		"content": content,
+	}
+}
+
+func compressScreenshot(raw []byte) ([]byte, string) {
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return raw, "image/png"
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 78}); err != nil {
+		return raw, "image/png"
+	}
+	if out.Len() < len(raw) {
+		return out.Bytes(), "image/jpeg"
+	}
+	return raw, "image/png"
 }
 
 func strArg(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return ""
-	}
-	s, _ := v.(string)
-	return s
+	v, _ := m[key].(string)
+	return v
 }
 
 func intArg(m map[string]any, key string) int {
-	if m == nil {
-		return 0
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return 0
-	}
-	switch n := v.(type) {
+	switch n := m[key].(type) {
 	case float64:
 		return int(n)
 	case int:
@@ -568,12 +413,17 @@ func intArg(m map[string]any, key string) int {
 	}
 }
 
-func textResult(s string) map[string]any {
-	return map[string]any{
-		"content": []map[string]any{
-			{"type": "text", "text": s},
-		},
+func boolArg(m map[string]any, key string) bool {
+	v, _ := m[key].(bool)
+	return v
+}
+
+func bearerToken(r *http.Request) string {
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
+		return strings.TrimSpace(authz[7:])
 	}
+	return ""
 }
 
 func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
@@ -582,21 +432,68 @@ func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func compressScreenshotToJPEG(rawB64 string, quality int) (string, string) {
-	if rawB64 == "" {
-		return "", ""
+func toolDefinitions() []map[string]any {
+	return []map[string]any{
+		toolDef("bash_exec", "Run a shell command inside the user's cloud computer (/workspace).", map[string]any{
+			"cmd":         prop("string", "Shell command to execute."),
+			"workdir":     prop("string", "Optional working directory."),
+			"timeout_sec": prop("integer", "Optional timeout in seconds (default 30)."),
+		}, "cmd"),
+		toolDef("file_read", "Read a text file inside the user's cloud computer.", map[string]any{
+			"path":       prop("string", "Path inside /workspace."),
+			"start_line": prop("integer", "Optional 1-based start line."),
+			"end_line":   prop("integer", "Optional 1-based end line."),
+		}, "path"),
+		toolDef("file_write", "Write a text file inside the user's cloud computer.", map[string]any{
+			"path":    prop("string", "Path inside /workspace."),
+			"content": prop("string", "Full file content."),
+		}, "path", "content"),
+		toolDef("file_list", "List files in a directory inside the user's cloud computer.", map[string]any{
+			"path": prop("string", "Directory path (default /workspace)."),
+		}),
+		toolDef("browser", "Automate Chrome by element ref. Prefer open, then snapshot, then click/type/press. screenshot only when pixels are required.", map[string]any{
+			"action":  enumProp("Browser action.", "open", "snapshot", "click", "type", "press", "scroll", "screenshot"),
+			"url":     prop("string", "URL for open."),
+			"ref":     prop("string", "Element ref from the latest snapshot, such as e1."),
+			"text":    prop("string", "Text to insert."),
+			"clear":   map[string]any{"type": "boolean", "description": "Select all and delete existing text before typing."},
+			"key":     prop("string", "Key or chord, such as Enter or Control+a."),
+			"delta_x": prop("integer", "Horizontal scroll delta."),
+			"delta_y": prop("integer", "Vertical scroll delta."),
+		}, "action"),
+		toolDef("desktop", "Instant X11 fallback for native apps and canvases. screenshot only when visual inspection is required.", map[string]any{
+			"action":  enumProp("Desktop action.", "click", "double_click", "right_click", "drag", "type", "key", "scroll", "screenshot"),
+			"x":       prop("integer", "X coordinate on the 1280x800 desktop."),
+			"y":       prop("integer", "Y coordinate on the 1280x800 desktop."),
+			"to_x":    prop("integer", "Drag end X."),
+			"to_y":    prop("integer", "Drag end Y."),
+			"delta_x": prop("integer", "Horizontal scroll delta."),
+			"delta_y": prop("integer", "Vertical scroll delta."),
+			"text":    prop("string", "Text to type."),
+			"key":     prop("string", "Key or chord, such as Return or ctrl+l."),
+		}, "action"),
 	}
-	rawBytes, err := base64.StdEncoding.DecodeString(rawB64)
-	if err != nil {
-		return rawB64, "image/png"
+}
+
+func toolDef(name, desc string, props map[string]any, required ...string) map[string]any {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": props,
 	}
-	img, err := png.Decode(bytes.NewReader(rawBytes))
-	if err != nil {
-		return rawB64, "image/png"
+	if len(required) > 0 {
+		schema["required"] = required
 	}
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
-		return rawB64, "image/png"
+	return map[string]any{
+		"name":        name,
+		"description": desc,
+		"inputSchema": schema,
 	}
-	return base64.StdEncoding.EncodeToString(buf.Bytes()), "image/jpeg"
+}
+
+func prop(typ, desc string) map[string]any {
+	return map[string]any{"type": typ, "description": desc}
+}
+
+func enumProp(desc string, values ...string) map[string]any {
+	return map[string]any{"type": "string", "description": desc, "enum": values}
 }

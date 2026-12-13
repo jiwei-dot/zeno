@@ -2,67 +2,155 @@ package model
 
 import "time"
 
-// SandboxState represents the lifecycle state of a user's cloud computer.
+// SandboxState represents the runtime state of a user's cloud computer container.
 type SandboxState string
 
 const (
-	StateStopped    SandboxState = "stopped"
-	StateRunning    SandboxState = "running"
-	StatePaused     SandboxState = "paused" // CPU frozen, RAM and process kept for millisecond resume
-	StateSuspended  SandboxState = "suspended"
-	StateWaking     SandboxState = "waking"
-	StateSuspending SandboxState = "suspending"
+	StateStopped SandboxState = "stopped"
+	StateRunning SandboxState = "running"
+	StatePaused  SandboxState = "paused" // cgroups freezer: RAM preserved for millisecond resume
 )
 
-// Sandbox tracks a single user's isolated VM, disk, slot assignment, and activity.
+// EngineKind identifies a supported mature coding/computer agent harness.
+type EngineKind string
+
+const (
+	EngineClaude      EngineKind = "claude"
+	EngineCodex       EngineKind = "codex"
+	EngineAntigravity EngineKind = "antigravity"
+	EngineGrok        EngineKind = "grok"
+)
+
+// AuthMode controls how an engine profile authenticates with its upstream provider.
+type AuthMode string
+
+const (
+	AuthModeAPIKey    AuthMode = "api_key"
+	AuthModeHostLogin AuthMode = "host_login"
+)
+
+// APIFormat defines the upstream HTTP wire format used in api_key proxy mode.
+type APIFormat string
+
+const (
+	APIFormatAnthropic APIFormat = "anthropic"
+	APIFormatOpenAI    APIFormat = "openai"
+)
+
+// User represents a registered platform account. Each user owns an isolated personal workspace.
+type User struct {
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	Username  string    `json:"username"`
+	Role      string    `json:"role"` // "admin" or "user"
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// IsAdmin reports whether the user holds administrator privileges.
+func (u User) IsAdmin() bool {
+	return u.Role == "admin"
+}
+
+// EngineProfile defines an admin-managed agent engine + model configuration.
+type EngineProfile struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Engine    EngineKind `json:"engine"`
+	AuthMode  AuthMode   `json:"auth_mode"`
+	APIFormat APIFormat  `json:"api_format,omitempty"`
+	BaseURL   string     `json:"base_url,omitempty"`
+	APIKeySet bool       `json:"api_key_set"`
+	ModelID   string     `json:"model_id"`
+	Enabled   bool       `json:"enabled"`
+	IsDefault bool       `json:"is_default"`
+	SortOrder int        `json:"sort_order"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
+// Sandbox tracks a user's persistent cloud computer container.
 type Sandbox struct {
-	UserID          string       `json:"user_id"`
-	State           SandboxState `json:"state"`
-	Slot            int          `json:"slot"` // -1 when not occupying an active slot
-	PID             int          `json:"pid,omitempty"`
-	AgentURL        string       `json:"agent_url,omitempty"`
-	VNCPort         int          `json:"vnc_port,omitempty"`
-	QMPSock         string       `json:"qmp_sock,omitempty"`
-	DiskPath        string       `json:"disk_path"`
-	SnapshotTag     string       `json:"snapshot_tag,omitempty"`
-	LastActivityAt  time.Time    `json:"last_activity_at"`
-	LastSnapshotAt  *time.Time   `json:"last_snapshot_at,omitempty"`
-	ActiveExecCount int          `json:"active_exec_count"`
-	WatchingCount   int          `json:"watching_count"`
-	TakeoverActive  bool         `json:"takeover_active"`
-	HasSnapshot     bool         `json:"has_snapshot"`
-	LastError       string       `json:"last_error,omitempty"`
-	LastResumeMs    int64        `json:"last_resume_ms,omitempty"`
-	ResumeTier      string       `json:"resume_tier,omitempty"` // memory, disk, cold, hot
+	UserID         string       `json:"user_id"`
+	ContainerName  string       `json:"container_name"`
+	WorkspaceDir   string       `json:"workspace_dir"`
+	State          SandboxState `json:"state"`
+	AgentURL       string       `json:"-"`
+	VNCPort        int          `json:"-"`
+	LastResumeTier string       `json:"last_resume_tier,omitempty"` // hot, memory, cold
+	LastResumeMs   int64        `json:"last_resume_ms,omitempty"`
+	LastActiveAt   time.Time    `json:"last_active_at"`
+	TakeoverActive bool         `json:"takeover_active"`
+	LastError      string       `json:"last_error,omitempty"`
 }
 
-// Event is broadcast to connected web clients watching a sandbox or the cluster.
-type Event struct {
-	Timestamp time.Time `json:"timestamp"`
-	UserID    string    `json:"user_id"`
-	Type      string    `json:"type"` // state_change, tool_start, tool_output, tool_result, queue_wait, screenshot
-	Tool      string    `json:"tool,omitempty"`
-	Message   string    `json:"message"`
-	Data      any       `json:"data,omitempty"`
+// Thread represents a multi-turn conversation owned by a single user.
+type Thread struct {
+	ID        string     `json:"id"`
+	UserID    string     `json:"user_id"`
+	Title     string     `json:"title"`
+	ProfileID string     `json:"profile_id"`
+	Engine    EngineKind `json:"engine"`
+	ModelID   string     `json:"model_id"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
 }
 
-// ClusterSnapshot summarizes slot occupancy and all known sandboxes.
-type ClusterSnapshot struct {
-	Driver     string     `json:"driver"`
-	MaxSlots   int        `json:"max_slots"`
-	UsedSlots  int        `json:"used_slots"`
-	QueueDepth int        `json:"queue_depth"`
-	Sandboxes  []*Sandbox `json:"sandboxes"`
+// ToolStep records one tool invocation within an assistant turn.
+type ToolStep struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Args       any    `json:"args,omitempty"`
+	Output     string `json:"output,omitempty"`
+	IsError    bool   `json:"is_error,omitempty"`
+	Done       bool   `json:"done"`
+	StartedAt  int64  `json:"started_at,omitempty"` // Unix milliseconds
+	DurationMs int64  `json:"duration_ms,omitempty"`
 }
 
-// ExecRequest runs a shell command inside the guest sandbox.
+// TimelineBlock is one chronological entry in an assistant turn:
+// a thinking segment, a tool call, or a text segment.
+type TimelineBlock struct {
+	Kind   string `json:"kind"` // "thinking", "tool", "text"
+	Text   string `json:"text,omitempty"`
+	StepID string `json:"step_id,omitempty"`
+}
+
+// Attachment references a user-uploaded file stored under the user's sandbox workspace.
+type Attachment struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ContentType   string `json:"content_type"`
+	Size          int64  `json:"size"`
+	WorkspacePath string `json:"workspace_path"`
+}
+
+// ThreadItem stores one user or assistant message in a thread.
+type ThreadItem struct {
+	ID          string          `json:"id"`
+	ThreadID    string          `json:"thread_id"`
+	TurnID      string          `json:"turn_id"`
+	Role        string          `json:"role"` // "user" or "assistant"
+	Engine      EngineKind      `json:"engine,omitempty"`
+	ModelID     string          `json:"model_id,omitempty"`
+	Text        string          `json:"text"`
+	Thinking    string          `json:"thinking,omitempty"`
+	Steps       []ToolStep      `json:"steps,omitempty"`
+	Timeline    []TimelineBlock `json:"timeline,omitempty"`
+	Phase       string          `json:"phase,omitempty"` // starting, thinking, tool, responding
+	Attachments []Attachment    `json:"attachments,omitempty"`
+	Status      string          `json:"status"` // running, completed, stopped, failed
+	Error       string          `json:"error,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+// --- Guest-agent HTTP RPC types (shared with cmd/guest-agent) ---
+
 type ExecRequest struct {
 	Cmd        string `json:"cmd"`
 	Workdir    string `json:"workdir,omitempty"`
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
 }
 
-// ExecResult holds command output from the guest agent.
 type ExecResult struct {
 	Stdout     string `json:"stdout"`
 	Stderr     string `json:"stderr"`
@@ -70,27 +158,23 @@ type ExecResult struct {
 	DurationMs int64  `json:"duration_ms"`
 }
 
-// FileReadRequest reads a file or line slice from the guest sandbox.
 type FileReadRequest struct {
 	Path      string `json:"path"`
 	StartLine int    `json:"start_line,omitempty"`
 	EndLine   int    `json:"end_line,omitempty"`
 }
 
-// FileReadResult returns file contents from the guest sandbox.
 type FileReadResult struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
 	Lines   int    `json:"lines"`
 }
 
-// FileWriteRequest writes content to a path inside the guest sandbox.
 type FileWriteRequest struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
 }
 
-// FileEntry describes a file or directory inside the guest workspace.
 type FileEntry struct {
 	Name  string `json:"name"`
 	Path  string `json:"path"`
@@ -98,26 +182,45 @@ type FileEntry struct {
 	Size  int64  `json:"size"`
 }
 
-// BrowserActionRequest drives Chromium or GUI input inside the guest.
 type BrowserActionRequest struct {
-	Action   string `json:"action"` // open, move, click, double_click, right_click, drag, scroll, type, key, screenshot
-	URL      string `json:"url,omitempty"`
-	X        int    `json:"x,omitempty"`
-	Y        int    `json:"y,omitempty"`
-	ToX      int    `json:"to_x,omitempty"`
-	ToY      int    `json:"to_y,omitempty"`
-	DeltaX   int    `json:"delta_x,omitempty"`
-	DeltaY   int    `json:"delta_y,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Key      string `json:"key,omitempty"`
-	Selector string `json:"selector,omitempty"`
+	Action string `json:"action"` // open, snapshot, click, type, press, scroll, screenshot
+	URL    string `json:"url,omitempty"`
+	Ref    string `json:"ref,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Clear  bool   `json:"clear,omitempty"`
+	Key    string `json:"key,omitempty"`
+	DeltaX int    `json:"delta_x,omitempty"`
+	DeltaY int    `json:"delta_y,omitempty"`
 }
 
-// BrowserActionResult returns action status and optional base64 PNG screenshot.
 type BrowserActionResult struct {
 	OK            bool   `json:"ok"`
 	Message       string `json:"message,omitempty"`
 	URL           string `json:"url,omitempty"`
 	Title         string `json:"title,omitempty"`
-	ScreenshotB64 string `json:"screenshot_b64,omitempty"`
+	Snapshot      string `json:"snapshot,omitempty"`
+	ScreenshotB64 string `json:"screenshot_b64,omitempty"` // populated only when action == "screenshot"
+	CursorX       int    `json:"cursor_x,omitempty"`
+	CursorY       int    `json:"cursor_y,omitempty"`
+	TargetLabel   string `json:"target_label,omitempty"`
+}
+
+type DesktopActionRequest struct {
+	Action string `json:"action"` // click, double_click, right_click, drag, type, key, scroll, screenshot
+	X      int    `json:"x,omitempty"`
+	Y      int    `json:"y,omitempty"`
+	ToX    int    `json:"to_x,omitempty"`
+	ToY    int    `json:"to_y,omitempty"`
+	DeltaX int    `json:"delta_x,omitempty"`
+	DeltaY int    `json:"delta_y,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Key    string `json:"key,omitempty"`
+}
+
+type DesktopActionResult struct {
+	OK            bool   `json:"ok"`
+	Message       string `json:"message,omitempty"`
+	ScreenshotB64 string `json:"screenshot_b64,omitempty"` // populated only when action == "screenshot"
+	CursorX       int    `json:"cursor_x,omitempty"`
+	CursorY       int    `json:"cursor_y,omitempty"`
 }

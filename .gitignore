@@ -9,6 +9,11 @@ data/
 bin/
 /sandboxd
 /guest-agent
+docker/guest-agent
+web/node_modules/
+web/dist/
+internal/server/dist/
+deploy/zeno.env
 
 # 临时输出
 out/

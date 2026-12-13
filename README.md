@@ -1,107 +1,51 @@
-# Zeno — 个人 AI 电脑与持久工作空间
+# Zeno v2 — 轻量级多引擎 AI 云电脑工作台
 
-**Zeno** 为每位用户提供一台可随时休眠、瞬间恢复的专属云电脑，以及能真正动手操作桌面、浏览器与文件的 AI 搭档：
-- **有限槽位支持更多并发用户**：比如物理内存只允许同时运行 **2 个槽位**，通过独立 `qcow2` 增量磁盘 + LRU 优先级休眠快照（`savevm` / `loadvm`）支持多用户按需无缝唤醒与接力使用。
-- **宿主机 MCP 网关（兼容 `pi` 等 Agent）**：AI 大脑只连接宿主机暴露的 `/mcp` 工具（`bash_exec`, `file_read`, `file_write`, `file_list`, `browser_navigate`, `browser_click`, `browser_type`, `browser_screenshot` 等）。调用休眠中的用户电脑时，网关会自动调度槽位并恢复快照，对上层透明。
-- **注册登录与 Claude 风格双栏工作台**：用户注册登录后即可拥有独立加密会话、专属云电脑画面（noVNC + 实时 AI 光标轨迹）与一键接管协作体验。
+**Zeno** 为小规模用户（≤ 10 人）提供一台**毫秒级冻结/唤醒**的专属持久化 Linux 云电脑，以及类似 T3 Code 的**多会话、多引擎** AI 编程与桌面协作工作台：
+
+- **多引擎统一接入（与 T3 Code 一致的宿主机子进程模式）**：同一工作台内无缝切换 **Codex**（`codex app-server`）、**Antigravity**（`antigravity acp` 常驻保热/闲置回收）、**Grok**（`grok -p --output-format stream-json`）与 **Claude**（`claude -p --output-format stream-json`）。四者都是直接拉起本机官方 CLI 的子进程，共享完全一致的受控隔离机制：空工作目录、禁用/拦截宿主机工具、仅通过单轮随机租约 Token 访问本地 `127.0.0.1` 的 MCP 与密钥代理，且均支持 `host_login` 与 `api_key` 两种凭证模式。
+- **多会话 + 跨引擎上下文交接**：每名用户可创建多个独立会话（Threads），每个会话支持多轮原生续聊；同一会话中途切换引擎时自动生成精简 `<context_handoff>` 交接上下文。
+- **轻量云电脑 + 两级休眠整盘持久化（方案 A+）**：Docker 只专心跑每名用户的专属桌面容器（`zeno-desktop-<用户名>`，XFCE4 + Chrome + x11vnc + `guest-agent`），`/workspace` 与 `/home/ubuntu` 独立持久挂载在宿主机硬盘：
+  - 短闲置自动 `docker pause` 冻在内存，再次唤醒 `docker unpause` **几十毫秒恢复**；
+  - 久置或超过热内存池上限（`ZENO_MAX_WARM`）按 LRU 自动 `docker stop` **释放 100% 内存且保留整块容器盘**，下次 `docker start` 1~2 秒无损恢复；
+  - 浏览器正在观看 noVNC 或接管时自动锁定，不会被误冻结；主动调用 `Reset` 可在保留 `/workspace` 与 `/home/ubuntu` 的前提下升级/重建桌面镜像。
+- **实时画面 + 一键接管**：前端集成 noVNC 实时画面与 AI 操作光标轨迹，人类可随时接管桌面（接管期间锁定防冻结）。
+- **平台统一凭证与隔离**：每名注册用户即独立空间；模型配置与加密密钥（AES-256-GCM）由管理员统一维护，既支持后台配置 API Key（经宿主机代理注入，密钥不进容器），也支持复用服务器本机登录态。
 
 ## 目录结构
 
-- `cmd/sandboxd` — 宿主机控制面（槽位调度器 + MCP Server + WebSocket 事件/VNC 代理 + Web UI）
-- `cmd/guest-agent` — 零依赖静态 Go 守护进程（编译后放入虚拟机内执行命令、文件、截图与时钟同步）
-- `internal/driver` — 虚拟化后端抽象（`QEMUDriver` + 本地可直接验证调度逻辑的 `MockDriver`）
-- `internal/qmp` — QEMU QMP Unix Socket 客户端（内存快照、气球驱动、状态控制）
-- `internal/scheduler` — 多用户有限槽位调度与快照换出/恢复引擎
-- `internal/mcp` — JSON-RPC 2.0 Streamable HTTP MCP 服务端
-- `scripts/` — 宿主机环境准备与轻量 Ubuntu 云电脑镜像构建脚本
+- `cmd/sandboxd` — 控制面主程序（SQLite WAL 存储 + 认证鉴权 + 桌面生命周期 + MCP/Key Proxy + 多引擎协调器 + HTTP/WS 服务）
+- `cmd/guest-agent` — 运行在云电脑容器内的静态 Go 代理（命令执行、文件读写、X11 键鼠/浏览器控制、截图）
+- `internal/store` — 单文件 SQLite WAL 数据层与平台加密凭证存储
+- `internal/auth` — 用户注册/登录、首个用户自动管理员、可选邮箱验证码
+- `internal/sandbox` — Docker 桌面容器生命周期、毫秒级冻/解、桌面执行锁与闲置冻结
+- `internal/mcp` — 基于单次随机租约 Token 鉴权的 JSON-RPC 2.0 MCP 网关
+- `internal/proxy` — 宿主机密钥注入反向代理（支持 Anthropic Messages、OpenAI 透传及双向协议转换）
+- `internal/engine` — 统一多引擎协调器与 `Codex` / `Antigravity` / `Claude` / `Grok` 适配器
+- `internal/server` — REST API、WebSocket 事件流、noVNC TCP 代理与前端静态托管
+- `web/` — Vite + React + TypeScript 工作台前端（构建输出至 `internal/server/dist`）
+- `docker/` — 桌面镜像（`Dockerfile.sandbox`）
 
-## 快速运行（Mock 模式，立即可用）
-
-无需安装 QEMU，先在本地直接验证 **2 槽位支持 5 个用户 + MCP 工具调用 + Web 实时观察**：
-
-```bash
-export PATH=/home/jiwei/.local/go/bin:$PATH
-go run ./cmd/sandboxd -driver mock -slots 2 -addr :8090
-```
-
-打开浏览器访问 `http://127.0.0.1:8090`。
-
-## 切换为真实 QEMU + KVM 模式
-
-1. 安装 QEMU 并加入 `kvm` 组（需要 `sudo` 密码）：
-   ```bash
-   chmod +x scripts/*.sh
-   ./scripts/setup-host.sh
-   ```
-2. 重启终端会话使 `kvm` 组生效，然后构建轻量虚拟机基础镜像（Ubuntu 24.04 + Xvfb + Openbox + Chromium + `guest-agent`）：
-   ```bash
-   ./scripts/build-guest-image.sh ./data/images
-   ```
-3. 启动控制面：
-   ```bash
-   go run ./cmd/sandboxd -driver qemu -slots 2 -addr :8090
-   ```
-
-## 连接 `pi`（或任意 MCP Client）
-
-将 MCP HTTP 端点指向特定用户沙箱（仅限宿主机回环地址访问）：
-- `POST http://127.0.0.1:8090/mcp?user=alice`（或通过请求头 `X-Sandbox-User: alice`）
-
-## 公网、多租户、多供应商、毫秒恢复
-
-- **公网访问**：`sandboxd` 只监听本机，TLS 和 WebSocket 由 Caddy 或 Nginx 暴露。配置 `ZENO_PUBLIC_URL` 后，`GET /api/public` 会返回入口地址。一键编译和检查清单：`./scripts/deploy-public.sh`。
-- **多供应商**：内置 OpenAI、Anthropic、DeepSeek、通义千问、Gemini、Moonshot、Groq、OpenRouter，以及自定义 OpenAI 兼容接口。密钥按租户保存，切换供应商不会清掉其它已保存的密钥。未填写密钥时，运行时沿用部署默认配置，但不会把默认密钥写进租户文件。
-- **多租户**：注册即创建一个个人租户。租户所有者可以把已注册、且尚未加入其他团队的用户拉进同一租户。成员只能操作自己的云电脑；所有者和租户管理员能看到本租户机器列表并管理供应商。`ZENO_TENANT_DEFAULT_SLOTS` 限制该租户同时占用的内存槽，不会去抢别的租户还空着的槽。
-- **毫秒级打开与恢复**：闲置时默认把云电脑冻在内存里（QEMU `stop`/`cont`，Docker `pause`/`unpause`）。再次打开走内存恢复，不重新启动虚拟机。只有槽位要让给别人，或控制面退出时，才把整机快照写到磁盘。冷启动和磁盘恢复仍然要按镜像大小计时，界面会标出 `memory` / `disk` / `cold` 和耗时。
-
-## 生产部署（面向外部客户）
-
-项目已在 `deploy/` 与 `scripts/` 目录提供完整的生产部署与运维模板：
-
-### 1. 编译生产二进制
+## 本地开发与构建
 
 ```bash
-export PATH=/home/jiwei/.local/go/bin:$PATH
+export PATH=/home/jiwei/.local/node/bin:/home/jiwei/.local/go/bin:$PATH
+
+# 1. 构建前端
+npm --prefix web install
+npm --prefix web run build
+
+# 2. 运行后端测试并编译
+go test ./...
 go build -o ./bin/sandboxd ./cmd/sandboxd
-chmod +x scripts/*.sh
+
+# 3. 启动（默认监听 127.0.0.1:8090）
+./bin/sandboxd
 ```
 
-### 2. 配置环境变量
+## 公网部署
 
-复制并按需编辑 [deploy/zeno.env.example](deploy/zeno.env.example)：
-- **控制面与资源配额**：`ZENO_ADDR=127.0.0.1:8090`、`ZENO_DRIVER=qemu`、`ZENO_MAX_SLOTS`、`ZENO_MEMORY_MB`、`ZENO_IDLE_SUSPEND_SEC`。
-- **管理员权限**：默认首个注册用户为管理员，也可通过 `ZENO_ADMIN_EMAILS`（逗号分隔）指定。只有管理员可查看/修改全局大模型设置（`/api/brain/config`）。
-- **邮件验证码**：配置 `ZENO_RESEND_API_KEY` + `ZENO_RESEND_FROM` 或 `ZENO_SMTP_*` 后，注册自动强制开启真实邮箱验证码。
-
-### 3. 配置 systemd 常驻守护与优雅停机
-
-使用 [deploy/zeno.service](deploy/zeno.service) 托管 `sandboxd`：
-- 进程异常退出时自动拉起（`Restart=on-failure`）。
-- `SIGTERM` 停机时自动等待助手请求收敛并将运行中的虚拟机休眠保存快照后再退出，避免客户数据丢失或磁盘锁残留。
-
-```bash
-sudo cp deploy/zeno.service /etc/systemd/system/zeno.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now zeno
-sudo journalctl -u zeno -f
-```
-
-### 4. 配置 HTTPS 反向代理（Caddy / Nginx）
-
-建议只让 `sandboxd` 监听 `127.0.0.1:8090`，对外由反向代理提供 HTTPS 与 WebSocket（`/ws/events/...`、`/ws/vnc/...`）透传。当请求携带 HTTPS 或 `X-Forwarded-Proto: https` 时，会话 Cookie 会自动启用 `Secure` 属性：
-- Caddy 示例（自动申请续期证书）：[deploy/Caddyfile.example](deploy/Caddyfile.example)
-- Nginx 示例：[deploy/nginx.conf.example](deploy/nginx.conf.example)
-
-### 5. 健康检查与上线冒烟测试
-
-- 存活探针：`GET /healthz`
-- 就绪探针：`GET /readyz`（检查状态目录可写及 QEMU 基础镜像存在）
-- 一键冒烟验证：
+使用 `./scripts/deploy-public.sh` 一键构建前端与二进制，配合 [deploy/Caddyfile.example](deploy/Caddyfile.example)（或 [deploy/nginx.conf.example](deploy/nginx.conf.example)）与 [deploy/zeno.service](deploy/zeno.service) 暴露 HTTPS/WSS，完成后运行：
 
 ```bash
 ./scripts/smoke-check.sh http://127.0.0.1:8090
 ```
-
-### 6. 数据备份建议
-
-全部客户状态与持久化盘位于 `data/` 目录（`auth.json`、`state.json`、`brain/brain-config.json`、`disks/`、`brain/users/<用户>/sessions/`）。建议在停机休眠窗口或通过 `qcow2` 只读快照定期备份 `data/`。
